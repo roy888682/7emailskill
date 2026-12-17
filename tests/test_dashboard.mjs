@@ -42,10 +42,26 @@ test('date ranges anchor on last saved date and keep one-day observations',()=>{
   assert.deepEqual(rangeFor(['2026-11-12'],'all'),['2026-11-12','2026-11-12']);
   assert.deepEqual(rangeFor([]),['','']);
 });
+test('cumulative return is the fifth point value, hidden like CAGR and segmented by its own gaps',()=>{
+  const history=mergeShards([{schema_version:1,dates:['2026-11-10','2026-11-11','2026-11-12'],series:{
+    'US:X':[[12,'2026-11-10','market_close',true,41121.04232525671],[13,'2026-11-11','market_close',true,null],[14,'2026-11-12','market_close',true,40000]],
+    'US:Y':[[110,'2026-11-10','market_close',false,250],null,[9,'2026-11-12','market_close',true]]}}]);
+  const x=pointsFor(history,'US:X','2026-11-10','2026-11-12');
+  assert.deepEqual(x.map(p=>p.cumulative),[41121.04232525671,null,40000]);
+  assert.deepEqual(segments(x,'cumulative').map(s=>s.length),[1,1]);
+  assert.deepEqual(segments(x).map(s=>s.length),[3]);
+  const y=pointsFor(history,'US:Y','2026-11-10','2026-11-12');
+  assert.equal(y[0].cumulative,null);
+  assert.equal(pointsFor(history,'US:Y','2026-11-10','2026-11-12',false)[0].cumulative,250);
+  assert.equal(y[2].cumulative,null);
+  assert.equal(percent(41121.04232525671),'+41,121.04%');
+});
 test('CSV preserves unrounded data and escapes spreadsheet formulas and commas',()=>{
-  const csv=csvFor([{id:'X',country:'US',ticker:'X',name:'=HYPERLINK("bad"),x'}],()=>[{date:'2026-11-12',cagr:12.3456789012345,actualDate:'2026-11-10',status:'latest_available',eligible:true}]);
+  const csv=csvFor([{id:'X',country:'US',ticker:'X',name:'=HYPERLINK("bad"),x'}],()=>[{date:'2026-11-12',cagr:12.3456789012345,cumulative:134.56789012345,actualDate:'2026-11-10',status:'latest_available',eligible:true}]);
   assert.ok(csv.startsWith('\ufeff'));
   assert.ok(csv.includes('12.3456789012345'));
+  assert.ok(csv.includes('"누적수익률(%)"'));
+  assert.ok(csv.includes('"12.3456789012345","134.56789012345"'));
   assert.ok(csv.includes('"\'=HYPERLINK(""bad""),x"'));
   assert.equal(percent(null),'—');
   assert.equal(percent(0),'0.00%');

@@ -141,6 +141,12 @@ class ETFHistoryTests(unittest.TestCase):
             self.assertEqual(index["dates"], ["2026-11-12", "2026-12-01"])
             november = json.loads((root / "site/history/2026-11.json").read_text(encoding="utf-8"))
             self.assertEqual(november["series"]["US:ETF"][0][0], example_proof()["etfs"][0]["lifetime_cagr"])
+            original = example_proof()["etfs"][0]
+            self.assertEqual(november["series"]["US:ETF"][0][4],
+                             (original["latest_adjusted_price"] / original["initial_adjusted_price"] - 1) * 100)
+            self.assertAlmostEqual(november["series"]["US:ETF"][0][4], 134.56789012345, places=9)
+            self.assertIsNone(november["series"]["US:MISSING"][0][4])
+            self.assertEqual(index["point_fields"][4], "cumulative_return")
             self.assertEqual(len(index["etfs"]), 4)
             self.assertEqual(next(r for r in index["etfs"] if r["ticker"] == "YOUNG")["last_observed_date"], "2026-11-12")
 

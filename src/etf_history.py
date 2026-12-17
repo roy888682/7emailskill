@@ -13,7 +13,15 @@ from pathlib import Path
 KST = timezone(timedelta(hours=9))
 SCHEMA = 1
 SOURCE_REPOSITORY = "https://github.com/roy888682/7emailskill"
-POINT_FIELDS = ["cagr", "price_end_date", "status", "eligible"]
+POINT_FIELDS = ["cagr", "price_end_date", "status", "eligible", "cumulative_return"]
+
+
+def cumulative_return(row):
+    """그날 저장한 최초·최근 가격 그대로의 누적수익률(%). 보고서 '누적' 열과 같은 식입니다."""
+    initial, latest = row.get("initial_price"), row.get("latest_price")
+    if not (_number(initial) and _number(latest)) or initial <= 0 or latest <= 0:
+        return None
+    return (latest / initial - 1) * 100
 
 
 def _date(value):
@@ -185,7 +193,7 @@ def build_site_data(history_directory, output_directory):
                 current["name"] = previous_name
             catalog[row["id"]] = current
             shard["series"].setdefault(row["id"], {})[snapshot["date"]] = [
-                row["cagr"], row["price_end_date"], row["status"], row["eligible"]]
+                row["cagr"], row["price_end_date"], row["status"], row["eligible"], cumulative_return(row)]
     for month, shard in months.items():
         shard["series"] = {key: [points.get(day) for day in shard["dates"]]
                             for key, points in sorted(shard["series"].items())}
