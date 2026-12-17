@@ -134,7 +134,7 @@ class EmailDeliveryTests(unittest.TestCase):
                 os.chdir(directory)
                 with patch.dict(os.environ, {"GMAIL_USER": "sender@example.test",
                                              "GMAIL_APP_PASSWORD": "private-password",
-                                             "RECIPIENT_EMAIL": "Receiver <ykhan@dacpole.com>",
+                                             "RECIPIENT_EMAIL": "Receiver <reader@example.test>",
                                              "ATTACH_FULL_REPORT_HTML": "0"}), patch("src.main.smtplib.SMTP_SSL") as smtp:
                     smtp.return_value.__enter__.return_value.sendmail.return_value = {}
                     send_email(html, "receipt test")
@@ -145,9 +145,9 @@ class EmailDeliveryTests(unittest.TestCase):
                     self.assertEqual(receipt["message_id"], message["Message-ID"])
                     self.assertTrue(receipt["message_id"].endswith("@example.test>"))
                     self.assertEqual(message["From"], "sender@example.test")
-                    self.assertEqual(message["To"], "ykhan@dacpole.com")
+                    self.assertEqual(message["To"], "reader@example.test")
                     self.assertEqual(receipt["recipient_count"], 1)
-                    self.assertTrue(receipt["recipient_matches_expected"])
+                    self.assertNotIn("reader@example.test", raw_receipt)
                     self.assertEqual(receipt["refused_recipient_count"], 0)
                     self.assertFalse(receipt["inbox_delivery_verified"])
                     self.assertRegex(receipt["accepted_at_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -170,8 +170,8 @@ class EmailDeliveryTests(unittest.TestCase):
                 receipt.write_text('{"status":"smtp_accepted"}', encoding="utf-8")
                 with patch.dict(os.environ, {"GMAIL_USER": "sender@example.test",
                                              "GMAIL_APP_PASSWORD": "private-password",
-                                             "RECIPIENT_EMAIL": "ykhan@dacpole.com"}), patch("src.main.smtplib.SMTP_SSL") as smtp:
-                    smtp.return_value.__enter__.return_value.sendmail.return_value = {"ykhan@dacpole.com": (550, b"rejected")}
+                                             "RECIPIENT_EMAIL": "reader@example.test"}), patch("src.main.smtplib.SMTP_SSL") as smtp:
+                    smtp.return_value.__enter__.return_value.sendmail.return_value = {"reader@example.test": (550, b"rejected")}
                     with self.assertRaisesRegex(RuntimeError, "did not accept every recipient"):
                         send_email("<p>test</p>", "refusal test")
                     self.assertFalse(receipt.exists())
@@ -193,6 +193,21 @@ class EmailDeliveryTests(unittest.TestCase):
                             send_email("<p>test</p>", "invalid recipient")
                         smtp.assert_not_called()
                         self.assertFalse(Path("work/smtp-accepted.json").exists())
+            finally:
+                os.chdir(original)
+
+    def test_missing_recipient_secret_has_no_hardcoded_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = os.getcwd()
+            try:
+                os.chdir(directory)
+                with patch.dict(os.environ, {"GMAIL_USER": "sender@example.test",
+                                             "GMAIL_APP_PASSWORD": "private-password"}), \
+                        patch("src.main.smtplib.SMTP_SSL") as smtp:
+                    os.environ.pop("RECIPIENT_EMAIL", None)
+                    with self.assertRaisesRegex(RuntimeError, "one valid email address"):
+                        send_email("<p>test</p>", "missing recipient")
+                    smtp.assert_not_called()
             finally:
                 os.chdir(original)
 

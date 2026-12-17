@@ -2058,7 +2058,8 @@ def compose_email_message(html, subject, user, to, inline_images=None, plain_tex
 def send_email(html, subject, inline_images=None, source_html=None):
     import hashlib
     user=os.environ["GMAIL_USER"]; pwd=os.environ["GMAIL_APP_PASSWORD"]
-    raw_to=os.environ.get("RECIPIENT_EMAIL","ykhan@dacpole.com")
+    # 수신 주소는 GitHub Secrets(RECIPIENT_EMAIL)로만 받습니다. 공개 저장소에 주소를 남기지 않습니다.
+    raw_to=os.environ.get("RECIPIENT_EMAIL","")
     preview_dir = Path("work")
     preview_dir.mkdir(exist_ok=True)
     receipt_path = preview_dir / "smtp-accepted.json"
@@ -2097,7 +2098,7 @@ def send_email(html, subject, inline_images=None, source_html=None):
             raise RuntimeError("SMTP did not accept every recipient; no complete acceptance receipt")
     receipt = {"status": "smtp_accepted", "message_id": str(msg["Message-ID"]),
                "accepted_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-               "recipient_count": len(recipients), "recipient_matches_expected": to.casefold() == "ykhan@dacpole.com",
+               "recipient_count": len(recipients),
                "refused_recipient_count": 0, "attachment_count": attachment_count,
                "body_sha256": hashlib.sha256(html.encode("utf-8")).hexdigest(),
                "body_bytes": len(html.encode("utf-8")),

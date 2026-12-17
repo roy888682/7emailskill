@@ -84,7 +84,7 @@ GitHub 저장소 → **Settings → Secrets and variables → Actions → New re
 |---------------------|----------------------------------|------------------------|
 | `GMAIL_USER`        | `yourname@gmail.com`             | 발신 Gmail 주소        |
 | `GMAIL_APP_PASSWORD`| `abcd efgh ijkl mnop`            | STEP 2에서 발급한 앱 비밀번호 |
-| `RECIPIENT_EMAIL`   | `ykhan@dacpole.com`              | 수신 이메일 주소       |
+| `RECIPIENT_EMAIL`   | `you@example.com`                | 수신 이메일 주소 (필수, 코드에 기본값 없음) |
 
 ---
 
@@ -133,7 +133,7 @@ pip install -r requirements.txt
 
 export GMAIL_USER="yourname@gmail.com"
 export GMAIL_APP_PASSWORD="your-app-password"
-export RECIPIENT_EMAIL="ykhan@dacpole.com"
+export RECIPIENT_EMAIL="you@example.com"
 
 python src/main.py
 ```
