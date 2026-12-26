@@ -88,10 +88,11 @@ def flag_html(market):
             'style="vertical-align:middle;margin-right:6px;border:1px solid #e2e8f0">')
 
 def inline_flag_sources(html):
-    encoded = {country: base64.b64encode(png).decode("ascii") for country,png in flag_images().items()}
-    pattern = r"""\bsrc\s*=\s*(?:["']cid:(u|k|ath-flag-us|ath-flag-kr)["']|cid:(u|k)(?=[\s/>]))"""
-    def replace(match):
-        cid = match.group(1) or match.group(2)
-        country = "us" if cid in ("u", "ath-flag-us") else "kr"
-        return 'src="data:image/png;base64,' + encoded[country] + '"'
-    return re.sub(pattern, replace, html)
+    """A standalone page: thousands of rows share one embedded copy of each flag."""
+    body = re.sub(r"""\s+src\s*=\s*(["']?)cid:(?:u|k|ath-flag-us|ath-flag-kr)\1(?=[\s/>])""", "", html)
+    if body == html:
+        return html
+    rules = "".join(f"img[alt={label}]{{content:url(data:image/png;base64,{base64.b64encode(flag_images()[country]).decode('ascii')})}}\n"
+                    for country, label in (("us", "성조기"), ("kr", "태극기")))
+    head, separator, rest = body.rpartition("</head>")
+    return f"{head}<style>\n{rules}</style>{separator}{rest}"

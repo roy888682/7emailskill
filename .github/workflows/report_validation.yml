@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'data/us-etf-metadata.json'
       - 'src/**'
       - 'tests/**'
       - 'tools/**'
@@ -11,6 +12,7 @@ on:
       - '.github/workflows/report_validation.yml'
   pull_request:
     paths:
+      - 'data/us-etf-metadata.json'
       - 'src/**'
       - 'tests/**'
       - 'tools/**'
@@ -24,7 +26,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -63,6 +65,7 @@ jobs:
               if index in (0, 7, 160):
                   actual_end = "2026-10-02" if index == 160 else "2026-10-06"
                   row["price_end_date"] = row["last_date"] = row["return_as_of"] = actual_end
+                  row["date_status"] = "latest_available"
                   row["lifetime_years"] = (date.fromisoformat(actual_end) - date.fromisoformat(row["price_start_date"])).days / 365.25
               if index in (0, 1, 2):
                   start_date = ("2026-04-01", "2025-10-07", "2025-10-06")[index]
@@ -98,10 +101,10 @@ jobs:
           tqqq.update(_etf_lifetime_metrics(tqqq))
           set_sample_period_returns(tqqq)
           comparison_only = []
-          for index in range(600):
+          for index in range(6600):  # The real report lists every US and Korean ETF, more than 7,000 rows.
               row = dict(base_etfs[0])
               row.update(make_stock("ONLY%04d" % index, asset_type="ETF"))
-              row["lifetime_cagr"] = 30.5 - index * .05
+              row["lifetime_cagr"] = 30.5 - index * .005
               row["initial_adjusted_price"] = 100.123456789
               row["latest_adjusted_price"] = row["initial_adjusted_price"] * (1 + row["lifetime_cagr"] / 100) ** row["lifetime_years"]
               row["cumulative_growth"] = row["latest_adjusted_price"] / row["initial_adjusted_price"]
@@ -122,18 +125,22 @@ jobs:
           data["etf_info"] = build_etf_info(data["us"], data["kr"], comparison_etfs=comparison_etfs)
           assert data["etf_info"]["rows"][0]["ticker"] == "TQQQ"
           assert all(row["ticker"] != "TQQQ" for row in data["us"])
-          assert data["etf_info"]["pool"] == 763 and data["etf_info"]["with_ret"] == 762
-          assert data["etf_info"]["eligible_count"] == 760 and data["etf_info"]["below_minimum_years"] == 2
-          ranked = data["etf_info"]["rows"]
-          assert len(ranked) == data["etf_info"]["eligible_count"]
+          assert data["etf_info"]["pool"] == 6763 and data["etf_info"]["with_ret"] == 6762
+          assert data["etf_info"]["eligible_count"] == 6760 and data["etf_info"]["below_minimum_years"] == 2
+          displayed = data["etf_info"]["rows"]
+          assert len(displayed) == data["etf_info"]["pool"]
+          ranked, others = displayed[:6760], displayed[6760:]
           assert ranked[-1]["ticker"] == cohort[-1]["ticker"] and ranked[-1]["lifetime_cagr"] < 0
           assert all(row["lifetime_years"] >= 1 for row in ranked)
           assert [row["lifetime_cagr"] for row in ranked] == sorted((row["lifetime_cagr"] for row in ranked), reverse=True)
           assert not {cohort[0]["ticker"], cohort[1]["ticker"]} & {row["ticker"] for row in ranked}
           assert cohort[2]["ticker"] in {row["ticker"] for row in ranked}
+          # Funds under one year and without a price stay visible after the ranking, without an annualized value.
+          assert {row["ticker"] for row in others[:2]} == {cohort[0]["ticker"], cohort[1]["ticker"]}
+          assert others[0]["cumulative_growth"] >= others[1]["cumulative_growth"] and others[2]["ticker"] == "NOHISTORY"
           data["new_us"] = data["us"][:5] + data["us"][75:99]
           data["new_kr"] = data["kr"][:1] + data["kr"][4:7]
-          for row in data["us"] + data["kr"] + ranked:
+          for row in data["us"] + data["kr"] + displayed:
               row["name"] = ("한국반도체인공지능산업솔루션 " if row["market"] != "US" else "Semiconductor Infrastructure Holdings ") + row["ticker"]
               row["industry"] = row["investment_area"] = "반도체 장비 및 인공지능 인프라"
               row["index"] = ["S&P500", "NASDAQ"] if row["market"] == "US" else ["KOSPI"]
@@ -141,12 +148,11 @@ jobs:
           directory.mkdir(exist_ok=True)
           html = render_email(**data)
           manifest = manifest_for(data)
-          assert manifest["etf"] == [row["ticker"] for row in ranked]
+          assert manifest["etf"] == [row["ticker"] for row in displayed]
           (directory / "email-body.html").write_text(html, encoding="utf-8")
-          (directory / "email-reference.html").write_text(render_email(**data, compact=False), encoding="utf-8")
           (directory / "report-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
           market_proof = bind_market_date_proof(html, manifest, validate_etf_market_dates(data["us"], data["kr"], data["info"], comparison_etfs=comparison_etfs))
-          assert len(market_proof["etfs"]) == 763
+          assert len(market_proof["etfs"]) == 6763
           assert sum(row.get("lifetime_years") is not None and row["lifetime_years"] < 1 for row in market_proof["etfs"]) == 2
           assert next(row for row in market_proof["etfs"] if row["ticker"] == "TQQQ")["in_ath_report"] is False
           assert next(row for row in market_proof["etfs"] if row["ticker"] == "TQQQ")["in_comparison_universe"] is True
@@ -154,7 +160,7 @@ jobs:
           (directory / "market-date-proof.json").write_text(json.dumps(market_proof, ensure_ascii=False), encoding="utf-8")
           PY
       - name: Verify complete native body at all desktop widths
-        run: python tools/preview_email.py --html work/email-body.html --manifest work/report-manifest.json --reference work/email-reference.html
+        run: python tools/preview_email.py --html work/email-body.html --manifest work/report-manifest.json
       - name: Save preview and validation evidence
         if: always()
         uses: actions/upload-artifact@v4

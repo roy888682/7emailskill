@@ -47,6 +47,41 @@ def _fields(style, source, url, evidence, verified=False):
     return dict(zip(STYLE_FIELDS, (style, source, url, verified, evidence)))
 
 
+# Findings derived from a provider's own statement, recorded by code so that the
+# statement does not have to be downloaded again for every fund every morning.
+RECORDED_STYLES = {
+    "A": ("Active", "Yahoo 펀드 운용 설명", "펀드 설명에 액티브 운용 명시"),
+    "P": ("Passive", "Yahoo 펀드 운용 설명", "펀드 설명에 지수 수익 추종 목적 명시"),
+    "a": ("Active", "Yahoo 펀드 운용방식 필드", "제공업체가 액티브 운용방식을 명시"),
+    "p": ("Passive", "Yahoo 펀드 운용방식 필드", "제공업체가 패시브 운용방식을 명시"),
+}
+
+
+def recorded_style_code(fields):
+    """Code of a US provider finding; checked issuer documents and unknowns have none."""
+    if fields.get("management_style_verified"):
+        return None
+    finding = (fields.get("management_style"), fields.get("management_style_source"),
+               fields.get("management_style_evidence"))
+    return next((code for code, known in RECORDED_STYLES.items() if known == finding), None)
+
+
+def recorded_us_style(ticker, code):
+    """Rebuild the same provenance fields from a recorded finding."""
+    official = OFFICIAL_STYLES.get(str(ticker).upper())
+    if official:
+        return _fields(official[0], official[1], official[2], official[3], True)
+    if code not in RECORDED_STYLES:
+        return unknown_management_style()
+    style, source, evidence = RECORDED_STYLES[code]
+    return _fields(style, source, _provider_url("US", ticker), evidence)
+
+
+def _provider_url(country, ticker):
+    return ("https://finance.yahoo.com/quote/" + quote(ticker) + "/profile/" if country == "US" else
+            "https://stock.naver.com/domestic/stock/" + quote(ticker) + "/total")
+
+
 def unknown_management_style():
     return _fields("미확인", "운용방식 근거 미확인", None, None)
 
@@ -93,8 +128,7 @@ def management_style_metadata(item, vendor_info=None):
     if official:
         return _fields(official[0], official[1], official[2], official[3], True)
     vendor_info = vendor_info if isinstance(vendor_info, dict) else {}
-    url = ("https://finance.yahoo.com/quote/" + quote(ticker) + "/profile/" if country == "US" else
-           "https://stock.naver.com/domestic/stock/" + quote(ticker) + "/total")
+    url = _provider_url(country, ticker)
     label = "Yahoo 펀드 운용방식 필드" if country == "US" else "네이버 ETF 운용방식 필드"
     for key in ("managementStyle", "managementType", "investmentManagementType", "etfManagementType"):
         value = str(vendor_info.get(key) or "").strip().casefold()

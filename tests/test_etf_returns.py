@@ -1,5 +1,4 @@
 """Regression tests for cumulative ETF periods, lifetime CAGR, and email columns."""
-import re
 import unittest
 from datetime import date, datetime, time
 from unittest.mock import patch
@@ -10,6 +9,13 @@ from src.main import (_calc_perf, _etf_period_returns, _etf_price_performance, _
                       _validated_etf_metadata, _kr_etf_adjusted_performance,
                       build_etf_info, etf_section_html, get_us_ath, get_kr_ath,
                       synchronize_etf_market_dates, validate_etf_market_dates)
+from src.email_layout import comparison_group, parse_report
+
+
+def return_cells(html, row=0):
+    """(text, class) of the seven return columns of one displayed ETF."""
+    cells = parse_report(html).xpath("//table[@id='returns']/tbody/tr")[row].findall("td")
+    return [(cell.text_content(), cell.get("class")) for cell in cells[4:11]]
 
 
 class EtfReturnTests(unittest.TestCase):
@@ -149,8 +155,10 @@ class EtfRankingAndHtmlTests(unittest.TestCase):
             self.dated_etf("KR_MISSING", None, return1y=1000.0),
         ]
         info = build_etf_info(us, kr)
+        # The younger fund and the fund without a price follow the complete ranking.
         self.assertEqual([s["ticker"] for s in info["rows"]],
-                         ["US_HIGH", "KR_MID", "US_LOW", "KR_ZERO"])
+                         ["US_HIGH", "KR_MID", "US_LOW", "KR_ZERO", "KR_NEW", "KR_MISSING"])
+        self.assertEqual([comparison_group(s) for s in info["rows"]], [0, 0, 0, 0, 1, 2])
         self.assertEqual(info["pool"], 6)
         self.assertEqual(info["with_ret"], 5)
         self.assertEqual((info["eligible_count"], info["below_minimum_years"]), (4, 1))
@@ -162,7 +170,7 @@ class EtfRankingAndHtmlTests(unittest.TestCase):
         self.assertEqual([s["ticker"] for s in info["rows"]], list(map(str, range(324, -1, -1))))
         self.assertEqual((info["pool"], info["with_ret"]), (325, 325))
 
-    def test_short_funds_at_either_end_do_not_consume_eligible_places(self):
+    def test_short_funds_at_either_end_follow_every_ranked_fund(self):
         older = [self.dated_etf("OLD%03d" % i, float(i)) for i in range(325)]
         short = [self.dated_etf("NEW%03d" % i, 1000.0 + i if i % 2 else -95.0,
                                 first_date="2025-07-01" if i % 2 else "2025-10-01", lifetime_years=5.0)
@@ -170,7 +178,9 @@ class EtfRankingAndHtmlTests(unittest.TestCase):
         source = short + older
         info = build_etf_info([], [], comparison_etfs=source)
         self.assertEqual([row["ticker"] for row in info["rows"]],
-                         ["OLD%03d" % i for i in range(324, -1, -1)])
+                         ["OLD%03d" % i for i in range(324, -1, -1)]
+                         + ["NEW%03d" % i for i in range(19, 0, -2)] + ["NEW%03d" % i for i in range(0, 20, 2)])
+        self.assertTrue(all(row["lifetime_years"] < 1 for row in info["rows"][325:]))
         self.assertEqual((info["pool"], info["with_ret"], info["eligible_count"], info["below_minimum_years"]),
                          (345, 345, 325, 20))
         self.assertEqual(len(source), 345)
@@ -187,7 +197,8 @@ class EtfRankingAndHtmlTests(unittest.TestCase):
         self.assertEqual(format(_etf_lifetime_metrics(short)["lifetime_years"], ".2f"), "1.00")
         self.assertEqual(format(_etf_lifetime_metrics(eligible)["lifetime_years"], ".2f"), "1.00")
         info = build_etf_info([short, eligible], [])
-        self.assertEqual([row["ticker"] for row in info["rows"]], ["ELIGIBLE"])
+        self.assertEqual([row["ticker"] for row in info["rows"]], ["ELIGIBLE", "SHORT"])
+        self.assertEqual([comparison_group(row) for row in info["rows"]], [0, 1])
         self.assertEqual((info["with_ret"], info["eligible_count"], info["below_minimum_years"]), (2, 1, 1))
         self.assertEqual(info["rows"][0]["lifetime_years"], 366 / 365.25)
 
@@ -197,32 +208,35 @@ class EtfRankingAndHtmlTests(unittest.TestCase):
                "cumulative_return": 159.4, "lifetime_cagr": 10.0,
                "inception": "2016-10-07", "lifetime_years": 10.0}
         html = etf_section_html({"rows": [row], "pool": 1, "with_ret": 1})
-        periods = re.findall(r'data-period="([^"]+)"', html)
-        self.assertEqual(periods, ["lifetime", "ytd", "1y", "2y", "3y", "10y", "cumulative"])
-        for expected in [">11.5</span>", ">12.3</span>", ">9.1</span>", ">8.0</span>", ">6.0</span>",
-                         ">159.4</span>", ">10.0</span>"]:
-            self.assertIn(expected, html)
-        self.assertIn("연평균 누적수익률 내림차순", html)
+        self.assertEqual([cell.text_content() for cell in parse_report(html).xpath("//table/thead/tr/th")][4:11],
+                         ["연환산", "연초", "1년", "2년", "3년", "10년", "누적"])
+        self.assertEqual(return_cells(html), [(text, None) for text in ("10.0", "11.5", "12.3", "8.0", "9.1", "6.0", "159.4")])
+        self.assertIn("누적연수 1년 이상 ETF의 연환산 내림차순", html)
 
     def test_missing_long_period_returns_keep_valid_cumulative_return(self):
         row = {"ticker": "NEW", "name": "New ETF", "return1y": 20.0,
-               "cumulative_return": 30.0, "lifetime_cagr": 15.0}
+               "cumulative_return": 30.0, "lifetime_cagr": 15.0, "lifetime_years": 1.9}
         html = etf_section_html({"rows": [row], "pool": 1, "with_ret": 1})
-        self.assertIn(">20.0</span>", html)
-        self.assertIn(">30.0</span>", html)
-        self.assertEqual(len(re.findall(r'<span[^>]*class="[^"]*flat[^"]*"[^>]*>-</span>', html)), 4)
+        self.assertEqual([text for text, _ in return_cells(html)], ["15.0", "-", "20.0", "-", "-", "-", "30.0"])
 
-    def test_missing_cumulative_return_is_shown_as_dash(self):
-        row = {"ticker": "ETF", "name": "Example ETF", "return1y": 10.0}
+    def test_a_fund_under_one_year_keeps_its_returns_without_an_annualized_value(self):
+        row = {"ticker": "NEW", "name": "New ETF", "return_ytd": -3.0, "cumulative_return": 30.0,
+               "lifetime_cagr": 900.0, "lifetime_years": .1}
         html = etf_section_html({"rows": [row], "pool": 1, "with_ret": 1})
-        self.assertIn('data-period="cumulative"', html)
-        self.assertEqual(len(re.findall(r'<span[^>]*class="[^"]*flat[^"]*"[^>]*>-</span>', html)), 6)
+        self.assertEqual(return_cells(html), [("-", "flat"), ("-3.0", "down")] + [("-", None)] * 4 + [("30.0", None)])
+        self.assertNotIn("900", html)
+
+    def test_a_fund_without_a_usable_price_interval_claims_no_return(self):
+        row = {"ticker": "ETF", "name": "Example ETF", "return1y": 10.0}
+        html = etf_section_html({"rows": [row], "pool": 1, "with_ret": 0})
+        self.assertEqual([text for text, _ in return_cells(html)], ["-"] * 7)
+        self.assertIn("No 1: 시세 미확보 1개", html)
 
     def test_footer_explains_cumulative_return_basis(self):
         row = {"ticker": "ETF", "name": "Example ETF", "return1y": 10.0}
         html = etf_section_html({"rows": [row], "pool": 1, "with_ret": 1})
         self.assertIn("(최근주가 ÷ 최초주가 - 1) × 100", html)
-        self.assertIn("연환산하지 않음", html)
+        self.assertIn("연환산하지 않습니다", html)
         self.assertIn("배당조정 미확인", html)
 
     def test_empty_pool_renders_without_errors(self):
@@ -283,7 +297,7 @@ class EtfLifetimeMetricTests(unittest.TestCase):
                             cumulative_return=10.0, return1y=None)
         info = build_etf_info([item], [])
         self.assertEqual((info["pool"], info["with_ret"]), (1, 1))
-        self.assertEqual(info["rows"], [])
+        self.assertEqual([comparison_group(row) for row in info["rows"]], [1])
         self.assertEqual((info["eligible_count"], info["below_minimum_years"]), (0, 1))
         metrics = _etf_lifetime_metrics(item)
         self.assertLess(metrics["lifetime_years"], 1)
@@ -312,7 +326,9 @@ class EtfLifetimeMetricTests(unittest.TestCase):
             with self.subTest(changed=changed):
                 item = self.example(**changed)
                 self.assertIsNone(_etf_lifetime_metrics(item))
-                self.assertEqual(build_etf_info([item], [])["rows"], [])
+                info = build_etf_info([item], [])
+                self.assertEqual((info["with_ret"], info["eligible_count"], info["below_minimum_years"]), (0, 0, 0))
+                self.assertEqual([comparison_group(row) for row in info["rows"]], [2])
 
     def test_unrounded_price_growth_controls_calculation_and_sort(self):
         dates = [date(2022, 1, 1), date(2026, 1, 1)]
@@ -596,8 +612,9 @@ class IndependentEtfComparisonTests(unittest.TestCase):
         self.assertEqual(proof["counts"]["US"], 1)
         self.assertEqual(proof["etfs"][0]["date_status"], "unavailable")
         self.assertEqual(proof["comparison_universe"], ["US:TQQQ"])
-        self.assertEqual(build_etf_info(ath, [], pool), {"rows": [], "pool": 1, "with_ret": 0,
-                                                        "eligible_count": 0, "below_minimum_years": 0})
+        info = build_etf_info(ath, [], pool)
+        self.assertEqual([(row["ticker"], comparison_group(row)) for row in info.pop("rows")], [("TQQQ", 2)])
+        self.assertEqual(info, {"pool": 1, "with_ret": 0, "eligible_count": 0, "below_minimum_years": 0})
 
     def test_korean_comparison_is_independent_of_general_stock_failure_and_ath(self):
         universe = {code: {"name": name, "market": "KOSPI", "is_etf": True}
@@ -605,7 +622,8 @@ class IndependentEtfComparisonTests(unittest.TestCase):
                                        ("333333", "ACE 이력없음"), ("444444", "TIGER 국채"))}
         histories = {"111111": ([date(2025, 12, 31), date(2026, 10, 30), date(2026, 11, 2)], [100, 70, 999]),
                      "222222": ([date(2026, 10, 29), date(2026, 10, 30)], [100, 101]),
-                     "333333": ([], [])}
+                     "333333": ([], []),
+                     "444444": ([date(2025, 12, 31), date(2026, 10, 30)], [100, 101])}
         pool = []
         with (patch("src.main.get_kr_universe", return_value={}) as stock_universe,
               patch("src.main.get_kr_etf_universe", return_value=universe),
@@ -616,8 +634,10 @@ class IndependentEtfComparisonTests(unittest.TestCase):
             ath = get_kr_ath(1400, date(2026, 10, 30), pool)
         sleep.assert_called_once_with(30)
         self.assertEqual(stock_universe.call_count, 2)
+        # The bond fund stands at its peak, yet only the complete ETF comparison lists it.
         self.assertEqual([row["ticker"] for row in ath], ["222222"])
-        self.assertEqual({row["ticker"] for row in pool}, {"111111", "222222", "333333"})
+        self.assertEqual({row["ticker"]: bool(row.get("bond_etf")) for row in pool},
+                         {"111111": False, "222222": False, "333333": False, "444444": True})
         prior = next(row for row in pool if row["ticker"] == "111111")
         self.assertEqual((prior["price_end_date"], prior["latest_adjusted_price"]), ("2026-10-30", 70))
         self.assertEqual(prior["gap"], -30.0)

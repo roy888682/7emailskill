@@ -9,9 +9,11 @@ from email.utils import formatdate, make_msgid, getaddresses
 from pathlib import Path
 
 if __package__:
-    from . import email_layout, email_flags, report_inline, native_email, us_naver_links, etf_strategy, etf_history
+    from . import (email_layout, email_flags, report_inline, native_email, us_naver_links, etf_strategy, etf_history,
+                   etf_labels, us_etf_market, us_etf_metadata)
 else:
     import email_layout, email_flags, report_inline, native_email, us_naver_links, etf_strategy, etf_history
+    import etf_labels, us_etf_market, us_etf_metadata
 from datetime import datetime, timedelta, date, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -445,7 +447,7 @@ def _current_ath_rows(rows, comparison_etfs, country, anchor):
     """Rebuild ETF membership after refresh without pruning the comparison corpus."""
     candidates = [row for row in rows if row.get("asset_type") != "ETF"]
     candidates += [row for row in comparison_etfs
-                   if ("US" if row.get("market") == "US" else "KR") == country]
+                   if ("US" if row.get("market") == "US" else "KR") == country and not row.get("comparison_only")]
     result, seen = [], set()
     for row in candidates:
         identity = str(row.get("ticker") or "")
@@ -750,7 +752,7 @@ def validate_etf_market_dates(us, kr, info, comparison_etfs=None):
             "return_ytd", "return1y", "return2y", "return3y", "return10y", "period_returns", "cumulative_return",
             "cumulative_growth", "lifetime_cagr", "lifetime_years", "return_as_of",
             "initial_adjusted_price", "latest_adjusted_price", "price_basis", "price_currency",
-            "price", "change", "gap", *ATH_PRICE_FIELDS, *PRICE_REFERENCE_FIELDS,
+            "price", "change", "gap", *ATH_PRICE_FIELDS, *PRICE_REFERENCE_FIELDS, "bond_etf",
             *etf_strategy.STYLE_FIELDS)
     counts = {"US": 0, "KR": 0}
     status_counts = {"market_close": 0, "latest_available": 0, "unavailable": 0}
@@ -797,6 +799,11 @@ def validate_etf_market_dates(us, kr, info, comparison_etfs=None):
             "market_dates": {country: value.isoformat() if value else None for country, value in anchors.items()},
             "comparison_universe": sorted(country + ":" + ticker for country, ticker in comparison_members),
             "etfs": audit, "counts": counts, "status_counts": status_counts}
+
+
+def _is_bulk_us_etf(item):
+    """US funds outside the major list, collected together by get_us_etf_comparison."""
+    return bool(item.get("comparison_only")) and item.get("market") == "US"
 
 
 def _refresh_etf_market_history(item, country, anchor):
@@ -868,8 +875,10 @@ def synchronize_etf_market_dates(us, kr, info, attempts=2, *, comparison_etfs=No
             if item.get("date_status") != "unavailable":
                 item.pop("date_status", None)
     for attempt in range(1, attempts + 1):
+        # The thousands of comparison-only US histories were retried by their own bounded
+        # collector; when the provider is a day late for all of them, asking again is useless.
         pending = [(country, item) for country, rows in groups for item in rows
-                   if item.get("asset_type") == "ETF" and (
+                   if item.get("asset_type") == "ETF" and not _is_bulk_us_etf(item) and (
                        _etf_market_date_error(item, anchors[country], country)
                        or _performance_date(item.get("price_end_date")) != anchors[country])]
         if not pending:
@@ -911,6 +920,7 @@ def synchronize_etf_market_dates(us, kr, info, attempts=2, *, comparison_etfs=No
                     log.warning("ETF 기준일 재조회 실패: %s:%s · 기대 %s · %s", country, item.get("ticker"), anchors[country], error)
         if attempt < attempts:
             time.sleep(1)
+    bulk = {"unavailable": [], "latest_available": []}
     for country, rows in groups:
         for item in rows:
             if item.get("asset_type") != "ETF":
@@ -922,16 +932,24 @@ def synchronize_etf_market_dates(us, kr, info, attempts=2, *, comparison_etfs=No
                 item["period_returns"] = {key: None for key in ETF_PERIOD_FIELDS}
                 item.pop("price_history_inception_mismatch", None)
                 item["date_status"] = "unavailable"
-                log.warning("ETF 수익률 계산불가: %s:%s · 후보 유지 · %s", country, item.get("ticker"), error)
+                if _is_bulk_us_etf(item):
+                    bulk["unavailable"].append(f"{item.get('ticker')}({item.get('history_error') or error})")
+                else:
+                    log.warning("ETF 수익률 계산불가: %s:%s · 후보 유지 · %s", country, item.get("ticker"), error)
             else:
                 end = _performance_date(item.get("price_end_date"))
                 item["date_status"] = ("unavailable" if end is None else
                                        "market_close" if end == anchors[country] else "latest_available")
                 item["return_as_of"] = end.isoformat() if end else None
-                if item["date_status"] == "latest_available":
+                if item["date_status"] == "latest_available" and _is_bulk_us_etf(item):
+                    bulk["latest_available"].append(f"{item.get('ticker')}({item['price_end_date']})")
+                elif item["date_status"] == "latest_available":
                     log.warning("ETF 과거 가용일 사용: %s:%s · 시장 기준 %s · 실제 수익률 기준 %s",
                                 country, item.get("ticker"), anchors[country], item["price_end_date"])
             item["requested_market_date"] = anchors[country].isoformat()
+    for label, status in (("ETF 수익률 계산불가", "unavailable"), ("ETF 과거 가용일 사용", "latest_available")):
+        if bulk[status]:
+            log.warning("%s: 미국 전체 목록 %s종목 · 후보 유지 · 예: %s", label, len(bulk[status]), ", ".join(bulk[status][:12]))
     proof = validate_etf_market_dates(us, kr, info, comparison_etfs)
     actual_dates = {}
     for country in ("US", "KR"):
@@ -1042,10 +1060,6 @@ def _won_to_jo(v):
     return round(x / 1e12, 4) if x >= 1e8 else round(x / 1e4, 4)
 
 # ── 한국 ETF 이름 기반 판별/분류 ────────────────────────────────────────────
-KR_ETF_BRANDS = ("KODEX","TIGER","ACE","KBSTAR","SOL","HANARO","ARIRANG","KOSEF",
-                 "KINDEX","TIMEFOLIO","WOORI","FOCUS","마이다스","히어로즈","RISE","PLUS",
-                 "KIWOOM","1Q","TIME ","WON ","BNK","HK ","TREX","UNICORN","마이티",
-                 "파워","에셋플러스","KOACT","TRUSTON")
 KR_BOND_ETF_KEYWORDS = ("채권","국채","국고채","회사채","통안채","크레딧","단기자금","종합채권",
                         "CD금리","MMF","머니마켓","KOFR","SOFR","금리","하이일드","미국채")
 KR_ETF_ISSUER_BRANDS = (
@@ -1061,10 +1075,8 @@ KR_ETF_ISSUER_BRANDS = (
     ("KOACT","삼성액티브자산운용"),("TRUSTON","트러스톤자산운용"),
 )
 
-def kr_is_etf_name(name: str) -> bool:
-    return any(name.upper().startswith(b) for b in KR_ETF_BRANDS)
-
 def kr_is_bond_etf(name: str) -> bool:
+    """The names that keep a bond fund out of the ATH and new-security tables; all join the comparison."""
     return any(kw in name for kw in KR_BOND_ETF_KEYWORDS)
 
 def kr_issuer_from_brand(name: str):
@@ -1236,21 +1248,7 @@ def parse_kr_etf_base(data):
             "investment_area_source": "Naver ETF 공시 분류" if isinstance(area, str) and area.strip() else None}
 
 # ── 미국 ETF 분류/보강 ───────────────────────────────────────────────────
-US_CATEGORY_KO = {
-    "Large Blend":"미국 대형 혼합","Large Growth":"미국 대형 성장","Large Value":"미국 대형 가치",
-    "Mid-Cap Blend":"미국 중형","Mid-Cap Growth":"미국 중형 성장","Mid-Cap Value":"미국 중형 가치",
-    "Small Blend":"미국 소형","Small Growth":"미국 소형 성장","Small Value":"미국 소형 가치",
-    "Technology":"기술","Health":"헬스케어","Financial":"금융","Industrials":"산업재",
-    "Utilities":"유틸리티","Communications":"커뮤니케이션","Consumer Cyclical":"경기소비재",
-    "Consumer Defensive":"필수소비재","Equity Energy":"에너지","Natural Resources":"천연자원",
-    "Equity Precious Metals":"귀금속 광산","Miscellaneous Sector":"기타 섹터",
-    "Foreign Large Blend":"선진국 대형","Foreign Large Growth":"선진국 성장","Foreign Large Value":"선진국 가치",
-    "Diversified Emerging Mkts":"신흥국","Europe Stock":"유럽","Japan Stock":"일본",
-    "China Region":"중국","India Equity":"인도","Pacific/Asia ex-Japan Stk":"아시아(일본 제외)",
-    "Infrastructure":"인프라","Trading--Leveraged Equity":"레버리지","Trading--Inverse Equity":"인버스",
-    "Global Real Estate":"글로벌 리츠","Real Estate":"리츠","World Large Stock":"글로벌 대형",
-    "Allocation--50% to 70% Equity":"자산배분","Digital Assets":"가상자산",
-}
+US_CATEGORY_KO = etf_labels.US_CATEGORIES
 
 def classify_us_etf(name: str, category) -> str:
     n = (name or "").upper()
@@ -1323,25 +1321,23 @@ def _etf_aum(v):
     return f"{v:,.2f}조" if v < 10 else f"{v:,.1f}조"
 
 def build_etf_info(us, kr, comparison_etfs=None):
-    """Rank every eligible ETF by descending CAGR."""
+    """List every ETF: ranked by CAGR, then funds under one year, then funds without a price."""
     pool = ([s for s in kr + us if s.get("asset_type") == "ETF"] if comparison_etfs is None
             else list(comparison_etfs))
-    ranked = []
-    with_ret = 0
-    below_minimum_years = 0
+    ranked, short, unavailable = [], [], []
     for item in pool:
         metrics = _etf_lifetime_metrics(item)
-        if metrics is not None:
-            with_ret += 1
-            # Eligibility uses the original price interval, never its rounded
-            # display text or an earlier official fund inception date.
-            if metrics["lifetime_years"] < email_layout.ETF_MINIMUM_YEARS:
-                below_minimum_years += 1
-                continue
-            ranked.append({**item, **metrics, **etf_strategy.management_style_metadata(item)})
+        row = {**item, **(metrics or {}), **etf_strategy.management_style_metadata(item)}
+        # Eligibility uses the original price interval, never its rounded
+        # display text or an earlier official fund inception date.
+        (unavailable if metrics is None else
+         short if metrics["lifetime_years"] < email_layout.ETF_MINIMUM_YEARS else ranked).append(row)
     ranked.sort(key=lambda item: item["lifetime_cagr"], reverse=True)
-    return {"rows": ranked, "pool": len(pool), "with_ret": with_ret,
-            "eligible_count": len(ranked), "below_minimum_years": below_minimum_years}
+    # An annualized figure from a few weeks is meaningless, so these compare by actual growth.
+    short.sort(key=lambda item: (-item["cumulative_growth"], str(item["ticker"])))
+    unavailable.sort(key=lambda item: str(item["ticker"]))
+    return {"rows": ranked + short + unavailable, "pool": len(pool), "with_ret": len(ranked) + len(short),
+            "eligible_count": len(ranked), "below_minimum_years": len(short)}
 
 
 def etf_section_html(etf_info):
@@ -1621,6 +1617,7 @@ def get_us_ath(usd_krw, comparison_etfs=None, us_last=None):
         for s in etf_items:
             s.setdefault("etf_kind", classify_us_etf(s["name"], None))
             s.setdefault("aum", s.get("mcap"))
+            s.update(bond_etf=False, exposure=etf_labels.us_exposure(s["name"]))
             s.update(_validated_etf_metadata(s))
         log.info(f"미국 ETF 상세 결과: 운용사 {sum(1 for s in etf_items if s.get('issuer'))}/{len(etf_items)}, "
                  f"추종지수 {sum(1 for s in etf_items if s.get('etf_index'))}/{len(etf_items)}, "
@@ -1639,6 +1636,82 @@ def get_us_ath(usd_krw, comparison_etfs=None, us_last=None):
         out = [item for item in out if _ath_is_current(item, anchor)]
     out.sort(key=lambda x:x["gap"])
     log.info(f"미국 최종:{len(out)}"); return out
+
+def _listed_close_check(raw_price, day, quote):
+    """Compare a raw endpoint with the same-day close in the independent ETF list.
+
+    Thinly traded funds close at slightly different prints, so a small difference stays
+    unverified; a large one means that the two sources disagree about the security.
+    """
+    result = {"reference_price": None, "reference_date": None, "reference_source": None,
+              "price_reference_status": "unverified", "price_reference_error": None}
+    close = (quote or {}).get("close")
+    if close is None or quote.get("close_date") != day.isoformat():
+        return result
+    result.update(reference_price=close, reference_date=day.isoformat(), reference_source=quote["url"])
+    difference = abs(raw_price - close)
+    if difference <= max(.02, close * .0002):
+        result["price_reference_status"] = "matched"
+    else:
+        result["price_reference_error"] = f"same-day raw close differs by {difference / close * 100:.2f}%"
+        if difference > close * .05:
+            result["price_reference_status"] = "mismatch"
+    return result
+
+
+def get_us_etf_comparison(usd_krw, us_last=None, known=()):
+    """Every other listed US ETF, for the return comparison only.
+
+    Returns (rows, coverage). A fund without a usable history stays in the rows, so the
+    report shows what could not be priced; the ATH and new-security tables never use them.
+    """
+    names, quotes, source = us_etf_market.us_etf_universe()
+    records = us_etf_metadata.load()
+    anchor, known = _performance_date(us_last) if us_last is not None else None, set(known)
+    targets = [ticker for ticker in names if ticker not in known]
+    log.info("미국 ETF 전체 목록: %s %s종목 · 추가 조회 %s종목 · 기본정보 %s종목",
+             source, len(names), len(targets), sum(ticker in records for ticker in targets))
+    reference = us_etf_market.NaverCloses()
+
+    def summarize(ticker, dates, adjusted, raw):
+        end = bisect.bisect_right(dates, anchor) if anchor is not None else len(dates)
+        quote = quotes.get(ticker)
+        dates, adjusted, raw, notes, basis = us_etf_market.usable_history(
+            dates[:end], adjusted[:end], raw[:end],
+            lambda start, stop: reference(quote["url"], start, stop) if quote else None, anchor or date.today())
+        second_source = quote if basis == us_etf_market.PRICE_BASIS else None  # Naver cannot confirm its own close.
+        return {**_etf_price_performance(dates, adjusted, price_basis=basis, price_currency="USD"),
+                **_listed_close_check(raw[-1], dates[-1], second_source), "history_notes": notes}
+    prices, failures = us_etf_market.collect_histories(targets, summarize)
+    rows = []
+    for ticker in targets:
+        quote, record = quotes.get(ticker) or {}, records.get(ticker) or {}
+        name = us_etf_market.display_name(ticker, names[ticker], record.get("name"), quote.get("name"))
+        value = quote.get("market_value_usd")
+        mcap = round(value * usd_krw / 1e12, 4) if value else None
+        area = etf_labels.us_area(name, record.get("category"))
+        row = {"ticker": ticker, "name": name, "asset_type": "ETF", "market": "US", "index": ["ETF"],
+               "comparison_only": True, "price": None, "change": None, "gap": None, "mcap": mcap, "aum": mcap,
+               "industry": None, "url": quote.get("url") or us_etf_market.quote_page(ticker),
+               "issuer": record.get("family"), "etf_index": None, **area,
+               "area_text": area["investment_area"] if area["bond_etf"] else None,
+               "price_basis": us_etf_market.PRICE_BASIS, "price_currency": "USD",
+               "history_error": failures.get(ticker), **prices.get(ticker, {}),
+               **etf_strategy.recorded_us_style(ticker, record.get("style"))}
+        if record.get("inception"):
+            row.update(inception=record["inception"], inception_verified=False,
+                       inception_source="Yahoo fundInceptionDate(가격이력 교차검증)")
+        rows.append(_validated_etf_metadata(row))
+    reviewed = [f"{row['ticker']}({'; '.join(row['history_notes'])})" for row in rows if row.get("history_notes")]
+    if reviewed:
+        log.warning("미국 ETF 시세 검토 후 오류 제외·대체: %s종목 · %s", len(reviewed), ", ".join(reviewed[:60]))
+    if failures:
+        log.warning("미국 ETF 가격이력 미확보: %s종목 · %s", len(failures),
+                    ", ".join(f"{ticker}({reason})" for ticker, reason in list(failures.items())[:40]))
+    log.info("미국 ETF 전체 수집: 가격 %s/%s · 시총 %s · 독립 시세 요청 %s회(무응답 %s)", len(prices), len(targets),
+             sum(row["mcap"] is not None for row in rows), reference.requests, reference.unanswered)
+    return rows, {"source": source, "listed": len(names)}
+
 
 # ── 한국: 가격·시총 Naver Finance, 미확인 일반주 업종만 Yahoo 메타데이터 보강 ──
 # 근거: finance.naver.com은 이미 업종 조회로 접속 성공이 확인됐고,
@@ -1847,17 +1920,15 @@ def get_kr_ath(usd_krw, kr_last=None, comparison_etfs=None):
     if not universe:
         log.warning("한국 주식·ETF 유니버스를 확보하지 못했습니다")
         return []
-    etf_targets = {code: meta for code, meta in universe.items()
-                   if (meta.get("is_etf") or kr_is_etf_name(meta["name"]))
-                   and not kr_is_bond_etf(meta["name"])}
+    etf_targets = {code: meta for code, meta in universe.items() if meta.get("is_etf")}
     log.info(f"한국 {len(universe)}종목 fchart 가격이력 조회 시작 (ETF {len(etf_universe)}종목 포함, 15 workers)...")
 
     def fetch_one(code, meta):
         name = meta["name"]
         if "스팩" in name:
             return None
-        etf_flag = bool(meta.get("is_etf")) or kr_is_etf_name(name)
-        if etf_flag and kr_is_bond_etf(name):
+        etf_flag = bool(meta.get("is_etf"))
+        if etf_flag and not compare and kr_is_bond_etf(name):
             return None
         dates, closes = _kr_price_history_dated(code, count=8000 if etf_flag else 3000)
         anchor = _performance_date(kr_last) if kr_last is not None else None
@@ -1929,14 +2000,14 @@ def get_kr_ath(usd_krw, kr_last=None, comparison_etfs=None):
     log.info(f"한국 일반주 업종: {sum(bool(item.get('industry')) for item in general)}/{len(general)} "
              f"(Yahoo 추가 조회 {len(missing)}개)")
 
-    # ETF 판별: 국내 ETF 목록 API 소속이면 확정, 아니면 운용사 브랜드 접두사로 보조 판별.
-    # 주식형·원자재 등 비채권 ETF는 통과시키고, 채권형 ETF만 이름 키워드로 제외.
-    before_etf_filter = len(out)
-    out = [s for s in out if not (s.get("is_etf") and kr_is_bond_etf(s["name"]))]
-    log.info(f"채권 ETF 제외: {before_etf_filter}종목 → {len(out)}종목")
-
+    # ETF 판별은 국내 ETF 전체 목록 소속 여부로만 합니다(예: BNK금융지주는 주식).
+    # 채권 ETF는 수익률 비교에만 넣고 ATH·신규 표에는 넣지 않습니다.
     for s in out:
         s["asset_type"] = "ETF" if s.get("is_etf") else "주식"
+        if s.get("is_etf"):
+            fixed, bond = etf_labels.kr_bond_area(s["name"]) or (None, False)
+            s.update(comparison_only=kr_is_bond_etf(s["name"]), bond_etf=bond, area_text=fixed,
+                     exposure=etf_labels.kr_exposure(s["name"]))
 
     etf_items = [s for s in out if s["asset_type"] == "ETF"]
     if etf_items:
@@ -1974,7 +2045,7 @@ def get_kr_ath(usd_krw, kr_last=None, comparison_etfs=None):
     if compare:
         comparison_etfs.extend(etf_items)
         out = [item for item in out if item.get("asset_type") != "ETF" or
-               (isinstance(item.get("gap"), (int, float)) and item["gap"] >= -10)]
+               (not item["comparison_only"] and isinstance(item.get("gap"), (int, float)) and item["gap"] >= -10)]
     out.sort(key=lambda x:x["gap"])
     log.info(f"한국 최종:{len(out)}")
     return out
@@ -2055,7 +2126,7 @@ def compose_email_message(html, subject, user, to, inline_images=None, plain_tex
     return msg
 
 
-def send_email(html, subject, inline_images=None, source_html=None):
+def send_email(html, subject, inline_images=None):
     import hashlib
     user=os.environ["GMAIL_USER"]; pwd=os.environ["GMAIL_APP_PASSWORD"]
     # 수신 주소는 GitHub Secrets(RECIPIENT_EMAIL)로만 받습니다. 공개 저장소에 주소를 남기지 않습니다.
@@ -2070,11 +2141,10 @@ def send_email(html, subject, inline_images=None, source_html=None):
         raise RuntimeError("RECIPIENT_EMAIL must contain one valid email address")
     to = recipients[0][1]
     msg = compose_email_message(html, subject, user, to, inline_images,
-                                report_inline.plain_report(source_html) if source_html and inline_images else None,
                                 attach_full_report=os.environ.get("ATTACH_FULL_REPORT_HTML", "0") == "1")
     wire = msg.as_bytes()
     (preview_dir / "email-preview.html").write_text(report_inline.inline_sources(html, inline_images or {}), encoding="utf-8")
-    tables = email_layout.inventory(source_html or html)
+    tables = email_layout.inventory(html)
     us_rows, kr_rows = len(tables["us"]), len(tables["kr"])
     attachment_count = sum(part.get_content_disposition() == "attachment" for part in msg.walk())
     log.info(f"메일 전체 본문: 미국 {us_rows}종목 / 한국 {kr_rows}종목 / "
@@ -2108,7 +2178,7 @@ def send_email(html, subject, inline_images=None, source_html=None):
     log.info("SMTP_ACCEPTED: %s", json.dumps(receipt, ensure_ascii=False))
     log.info("✅ SMTP 접수 성공 · 수신함 도착 여부는 별도 확인")
 
-CODE_VERSION = "2026-11-06-verified-ath-prices-and-consistent-split-history"
+CODE_VERSION = "2026-12-26-every-listed-us-and-korean-etf"
 
 def main(prepare_only=False):
     log.info(f"=== ATH 리포트 시작 (코드버전: {CODE_VERSION}) ===")
@@ -2120,6 +2190,15 @@ def main(prepare_only=False):
     # populating their output list. Real collectors retain every ETF candidate.
     if not comparison_etfs:
         comparison_etfs = [row for row in kr + us if row.get("asset_type") == "ETF"]
+    # 나머지 미국 ETF 전체는 수익률 비교에만 추가합니다. ATH·신규 표의 대상은 그대로입니다.
+    try:
+        other_us_etfs, us_listing = get_us_etf_comparison(
+            usd_krw, info.get("us_last"), {row["ticker"] for row in comparison_etfs if row.get("market") == "US"})
+    except Exception:
+        # 추가 목록의 장애로 매일 보내는 리포트 전체를 멈추지 않으며, 빠진 사실은 메일에 그대로 표시합니다.
+        log.exception("미국 ETF 전체 목록 수집 실패 · 주요 미국 ETF만 비교")
+        other_us_etfs, us_listing = [], {"source": None, "listed": None}
+    comparison_etfs.extend(other_us_etfs)
     synchronize_etf_market_dates(us, kr, info, comparison_etfs=comparison_etfs)
     # Updated ETF quotes can change ATH membership; they must never change
     # membership of the independent cumulative-return comparison corpus.
@@ -2146,12 +2225,15 @@ def main(prepare_only=False):
     for s in us: s["streak"] = us_streak.get(s["ticker"], 1)
     for s in kr: s["streak"] = kr_streak.get(s["ticker"], 1)
 
-    # ATH와 독립된 비채권 ETF 풀의 적격 종목 전체를 연평균 수익률로 정렬합니다.
+    # ATH와 독립된 한국·미국 ETF 전체입니다. 1년 이상은 연평균 수익률, 1년 미만은 누적수익률로 정렬합니다.
+    for item in comparison_etfs:
+        item["area_label"] = email_layout.brief_investment_text(item)
     etf_info = build_etf_info(us, kr, comparison_etfs)
+    etf_info["us_listing"] = us_listing
     log.info(f"ETF 섹션: 풀 {etf_info['pool']}개 / 연평균 누적수익률 산출 {etf_info['with_ret']}개 / "
              f"누적연수 {email_layout.ETF_MINIMUM_YEARS}년 이상 {etf_info['eligible_count']}개 / "
              f"{email_layout.ETF_MINIMUM_YEARS}년 미만 {etf_info['below_minimum_years']}개 / "
-             f"높은순 전체 {len(etf_info['rows'])}개")
+             f"메일 수록 전체 {len(etf_info['rows'])}개")
     for item in comparison_etfs:
         if item.get("ticker") == "TQQQ" and item.get("market") == "US":
             metrics = _etf_lifetime_metrics(item) or {}
@@ -2183,18 +2265,16 @@ def main(prepare_only=False):
     email_layout.validate_etf_date_proof(email_html, expected, market_dates)
     log.info(f"기본 표 검증: 미국 {len(expected['us'])} · 한국 {len(kr)} · "
              f"신규 {len(new_us) + len(new_kr)}개 / 단일 메일")
-    subject = build_subject(info) + f" · ETF {email_layout.ETF_MINIMUM_YEARS}년 이상 전체종목 " + datetime.now(KST).strftime("%H:%M:%S")
+    subject = build_subject(info) + " · ETF 전체종목 " + datetime.now(KST).strftime("%H:%M:%S")
     if prepare_only:
-        size = native_email.validate_source_size(email_html)
+        size, _ = native_email.validate_delivery_size(email_html)
         directory = Path("work")
         directory.mkdir(exist_ok=True)
         (directory / "email-body.html").write_text(email_html, encoding="utf-8")
-        reference = email_layout.render_email(us, kr, info, usd_krw, new_us, new_kr, diag, indices,
-                                              etf_info, compact=False)
-        (directory / "email-reference.html").write_text(reference, encoding="utf-8")
         (directory / "email-preview.html").write_text(email_flags.inline_flag_sources(email_html), encoding="utf-8")
         (directory / "report-manifest.json").write_text(json.dumps(expected), encoding="utf-8")
-        (directory / "market-date-proof.json").write_text(json.dumps(market_dates, ensure_ascii=False, indent=2), encoding="utf-8")
+        (directory / "market-date-proof.json").write_text(
+            json.dumps(market_dates, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         etf_history.write_json(directory / "etf-tracker-snapshot.json",
                                etf_history.make_snapshot(market_dates, comparison_etfs))
         (directory / "email-subject.txt").write_text(subject, encoding="utf-8")
@@ -2214,38 +2294,25 @@ def send_prepared():
     if not isinstance(manifest, dict) or set(manifest) != {"us", "kr", "new", "etf"}:
         raise RuntimeError("Prepared report requires the single complete ETF ranking")
     email_layout.validate_inventory(html, manifest)
-    html_bytes = native_email.validate_source_size(html)
+    html_bytes, _ = native_email.validate_delivery_size(html)
     proof = json.loads((directory / "preview-passed.json").read_text(encoding="utf-8"))
     verify_prepared_market_dates(html, manifest, directory, proof)
     import hashlib
     if (
         proof.get("sha256") != hashlib.sha256(html.encode("utf-8")).hexdigest()
         or proof.get("all_passed") is not True
-        or proof.get("layout_unchanged") is not True
         or proof.get("html_bytes") != html_bytes
         or proof.get("counts") != {key: len(values) for key, values in manifest.items()}
+        or proof.get("numbering_checked") is not True
+        or proof.get("us_link_clicks") != len(manifest["us"])
+        or proof.get("us_font_matches_kr") is not True
+        or proof.get("high_font_matches_kr") is not True
         or set(proof.get("hosts", [])) != {"standalone", "gmail"}
         or set(proof.get("viewports", [])) != {900, 1024, 1280, 1600, 1920}
     ):
         raise RuntimeError("Email changed or browser validation proof is incomplete")
-    delivery=(directory/"email-delivery.html").read_text(encoding="utf-8")
-    package_bytes=(directory/"native-report.json").read_bytes()
-    package=json.loads(package_bytes)
-    if (proof.get("delivery_sha256")!=hashlib.sha256(delivery.encode("utf-8")).hexdigest()
-        or proof.get("native_package_sha256")!=hashlib.sha256(package_bytes).hexdigest()
-        or proof.get("delivery_checked") is not True
-        or proof.get("native_checked") is not True
-        or proof.get("numbering_checked") is not True
-        or proof.get("us_link_clicks")!=len(manifest["us"])
-        or proof.get("us_font_matches_kr") is not True
-        or proof.get("high_font_matches_kr") is not True
-        or set(proof.get("delivery_viewports",[]))!={900,1024,1280,1600,1920}):
-        raise RuntimeError("Actual native delivery body or font proof is incomplete")
-    assets=native_email.verify_package(html,delivery,manifest,package,directory)
-    if assets != {} or re.search(r"cid:us-report-|id=['\"]us-display",delivery):
-        raise RuntimeError("Production delivery must contain native US table text")
-    send_email(delivery,(directory/"email-subject.txt").read_text(encoding="utf-8"),
-               inline_images={},source_html=html)
+    # The browser checked this exact body, so nothing may be converted between the check and delivery.
+    send_email(html, (directory / "email-subject.txt").read_text(encoding="utf-8"))
     save_snapshots(json.loads((directory / "pending-snapshots.json").read_text(encoding="utf-8")))
 
 

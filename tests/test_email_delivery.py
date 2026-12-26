@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from src.main import (compose_email_message, send_email, build_subject, main, send_prepared,
                       validate_etf_market_dates, bind_market_date_proof, build_etf_info)
-from tools.preview_email import sample_data, make_stock
+from tools.preview_email import large_data, make_stock, manifest_for, render_sample, sample_data
 from datetime import date
 import re
 from src.email_layout import inventory, render_email, validate_size
@@ -62,24 +62,11 @@ class EmailDeliveryTests(unittest.TestCase):
                 smtp.assert_not_called()
 
     def test_large_live_sized_report_reaches_smtp_with_every_row_without_attachment(self):
-        data = sample_data()
-        base_etfs = data["etf_info"]["rows"]
-        etf_count = 750
-        compared = [dict(base_etfs[index % len(base_etfs)], ticker="ETF%03d" % index)
-                    for index in range(etf_count)]
-        data["etf_info"].update(rows=compared, pool=etf_count, with_ret=etf_count,
-                                eligible_count=etf_count, below_minimum_years=0)
-        data["us"] = [make_stock("US%04d" % number, number=number) for number in range(240)]
-        for row in data["us"]:
-            row["name"] = "Example Semiconductor Company " + row["ticker"]
-            row["industry"] = "반도체 장비 및 소재"
-        data["new_us"] = data["us"][:25]
-        source = render_email(**data)
-        expected = inventory(source)
-        self.assertEqual(expected["etf"], ["ETF%03d" % number for number in range(etf_count)])
+        data = large_data()
+        delivery, expected = render_sample(data), manifest_for(data)
+        self.assertEqual(len(expected["etf"]), 7500)
+        self.assertTrue(native_email.clipping_risk(delivery))
         with tempfile.TemporaryDirectory() as directory:
-            delivery, _ = native_email.prepare(source, expected, directory)
-            self.assertTrue(native_email.clipping_risk(delivery))
             original = os.getcwd()
             try:
                 os.chdir(directory)
@@ -221,6 +208,7 @@ class EmailDeliveryTests(unittest.TestCase):
             patch("src.main.get_market_indices", return_value=data["indices"]),
             patch("src.main.get_us_ath", return_value=data["us"]),
             patch("src.main.get_kr_ath", return_value=data["kr"]),
+            patch("src.main.get_us_etf_comparison", return_value=([], {"source": "거래소 공식 상장목록", "listed": 10})),
             patch("src.main.load_snapshots", return_value={}),
             patch("src.main.save_snapshots"),
             patch("src.main.send_email") as send,
@@ -250,6 +238,8 @@ class EmailDeliveryTests(unittest.TestCase):
         us[0]["ath_end_date"] = "2026-10-08"
         tqqq = dict(next(row for row in data["us"] if row.get("ticker") == "TQQQ"), gap=-28.6)
         comparison_etfs = [us[0], tqqq]
+        for row in comparison_etfs:
+            row["date_status"] = "latest_available"
         etf_info = build_etf_info(us, [], comparison_etfs=comparison_etfs)
         html = render_email(us, [], info, 1342, etf_info=etf_info)
         manifest = inventory(html)
@@ -264,9 +254,10 @@ class EmailDeliveryTests(unittest.TestCase):
         self.assertIn("26-10-07", html)
         market_bytes = json.dumps(market_proof, ensure_ascii=False, indent=2).encode("utf-8")
         proof = {"sha256":hashlib.sha256(html.encode("utf-8")).hexdigest(),
-                 "all_passed":True, "layout_unchanged":True, "html_bytes":len(html.encode("utf-8")),
+                 "all_passed":True, "html_bytes":len(html.encode("utf-8")),
                  "counts":{key:len(values) for key,values in manifest.items()},
                  "hosts":["standalone","gmail"], "viewports":[900,1024,1280,1600,1920],
+                 "numbering_checked":True,"us_link_clicks":1,"us_font_matches_kr":True,"high_font_matches_kr":True,
                  "market_dates_checked":True,"period_returns_checked":True,"management_styles_checked":True,
                  "market_dates_sha256":hashlib.sha256(market_bytes).hexdigest()}
         with tempfile.TemporaryDirectory() as directory:
@@ -285,15 +276,10 @@ class EmailDeliveryTests(unittest.TestCase):
                 Path("work/market-date-proof.json").write_bytes(market_bytes)
                 Path("work/email-subject.txt").write_text("test", encoding="utf-8")
                 Path("work/pending-snapshots.json").write_text("{}", encoding="utf-8")
-                delivery,package=native_email.prepare(html,manifest,Path("work"))
-                proof.update(delivery_sha256=hashlib.sha256(delivery.encode("utf-8")).hexdigest(),
-                             native_package_sha256=hashlib.sha256(Path("work/native-report.json").read_bytes()).hexdigest(),
-                             delivery_checked=True,delivery_viewports=[900,1024,1280,1600,1920],
-                             native_checked=True,us_font_matches_kr=True,high_font_matches_kr=True,
-                             us_link_clicks=1,numbering_checked=True)
                 for change in ({"market_dates_checked":False}, {"period_returns_checked":False}, {"management_styles_checked":False}, {"market_dates_sha256":"bad"},
-                               {"native_checked":False}, {"high_font_matches_kr":False}, {"us_font_matches_kr":False}, {"delivery_viewports":[1600,1920]}, {"numbering_checked":False}, {"us_link_clicks":2}, {"delivery_checked":False}, {"delivery_sha256":"bad"}, {"native_package_sha256":"bad"}, {"delivery_viewports":[]}, {"all_passed":False}, {"layout_unchanged":False}, {"html_bytes":1}, {"hosts":["standalone"]},
-                               {"viewports":[1024]}, {"counts":{}}, {"sha256":"bad"}):
+                               {"high_font_matches_kr":False}, {"us_font_matches_kr":False}, {"numbering_checked":False}, {"us_link_clicks":2},
+                               {"all_passed":False}, {"html_bytes":1}, {"hosts":["standalone"]}, {"viewports":[1600,1920]},
+                               {"viewports":[]}, {"counts":{}}, {"sha256":"bad"}):
                     with self.subTest(change=change):
                         Path("work/preview-passed.json").write_text(json.dumps(dict(proof, **change)), encoding="utf-8")
                         with patch("src.main.send_email") as send:
@@ -341,9 +327,15 @@ class EmailDeliveryTests(unittest.TestCase):
                             smtp.assert_not_called()
                 Path("work/market-date-proof.json").write_bytes(market_bytes)
                 Path("work/preview-passed.json").write_text(json.dumps(proof), encoding="utf-8")
+                # Even an invisible change after the browser check stops delivery.
+                Path("work/email-body.html").write_text(html.replace("</body>", " </body>"), encoding="utf-8")
+                with patch("src.main.send_email") as send, self.assertRaises(RuntimeError):
+                    send_prepared()
+                send.assert_not_called()
+                Path("work/email-body.html").write_text(html, encoding="utf-8")
                 with patch("src.main.send_email") as send, patch("src.main.save_snapshots"):
                     send_prepared()
-                    send.assert_called_once_with(delivery, "test",inline_images={},source_html=html)
+                    send.assert_called_once_with(html, "test")
             finally:
                 os.chdir(original)
 

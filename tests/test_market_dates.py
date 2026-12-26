@@ -308,6 +308,7 @@ class MarketDateSynchronizationTests(unittest.TestCase):
               patch("src.main.get_market_indices", return_value={}),
               patch("src.main.get_us_ath", return_value=candidates),
               patch("src.main.get_kr_ath", return_value=[]),
+              patch("src.main.get_us_etf_comparison", return_value=([], {"source": "거래소 공식 상장목록", "listed": 1})),
               patch("src.main.yf.Ticker") as ticker,
               patch("src.main.time.sleep"),
               patch("src.main.send_email") as send,
@@ -345,8 +346,9 @@ class MarketDateSynchronizationTests(unittest.TestCase):
                     "initial_adjusted_price", "latest_adjusted_price"):
             self.assertIsNone(item.get(key), key)
         self.assertEqual(item["period_returns"], {key:None for key in ("ytd", "1y", "2y", "3y", "10y")})
-        self.assertEqual(build_etf_info(candidates, []), {"rows":[], "pool":1, "with_ret":0,
-                                                        "eligible_count":0, "below_minimum_years":0})
+        report = build_etf_info(candidates, [])
+        self.assertEqual([(row["ticker"], row["date_status"]) for row in report.pop("rows")], [("NO_HISTORY", "unavailable")])
+        self.assertEqual(report, {"pool":1, "with_ret":0, "eligible_count":0, "below_minimum_years":0})
         mixed = dict(item, latest_adjusted_price=123.0)
         with self.assertRaises(RuntimeError):
             validate_etf_market_dates([mixed], [], market_info())

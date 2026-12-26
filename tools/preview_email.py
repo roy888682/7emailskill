@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Verify all email rows in both standalone and Gmail-style desktop hosts."""
 import argparse
-import base64
 import hashlib
 import json
-import io
-from datetime import date
-from PIL import Image, ImageChops
+import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +75,7 @@ def set_sample_management_style(row, variant):
 
 def sample_data():
     import math
+    from src.main import _validated_etf_metadata
     us = [make_stock("US%04d" % i, number=i) for i in range(203)]
     kr = [make_stock("KR%04d" % i, market="KOSPI", number=i) for i in range(7)]
     us_etfs = [("SOXL", "Direxion Daily Semiconductor Bull 3X Shares"),
@@ -117,7 +117,9 @@ def sample_data():
                          "etf_kind": "레버리지·성장주" if rank < 4 else "주식형·대표지수",
                          "investment_area": "한국반도체" if korean else "미국반도체",
                          "inception": "2016-05-19", "first_date": "2016-05-19",
+                         "inception_verified": True, "inception_source": "합성 검증용 상장일",
                          "last_date": "2026-10-07", "return_as_of": "2026-10-07"})
+            item = _validated_etf_metadata(item)  # Checked issuer dates replace a synthetic one, as in a real run.
             set_sample_period_returns(item)
             set_sample_management_style(item, rank)
             etfs.append(item)
@@ -133,13 +135,55 @@ def sample_data():
 
 
 def preview_data():
+    """The sample report plus funds under one year old and one without a price."""
+    from src.main import build_etf_info, ETF_CALCULATION_FIELDS, ETF_PERIOD_FIELDS
     data = sample_data()
     data["new_us"] = data["new_us"][:10]
+    rows, others = data["etf_info"]["rows"], []
+    for number, (source, ticker, name, growth) in enumerate((
+            (rows[0], "YOUNG", "Recently Listed Semiconductor Equity ETF", 1.5),
+            (rows[1], "0193W0", "합성 단기금융채 액티브", .97))):
+        item = dict(source, ticker=ticker, name=name, comparison_only=True, bond_etf=number == 1,
+                    area_text="채권·금융·특수채" if number else None,
+                    price_start_date="2026-08-03", first_date="2026-08-03", inception="2026-08-03",
+                    latest_adjusted_price=source["initial_adjusted_price"] * growth)
+        others.append(set_sample_period_returns(item))
+    others.append(dict(rows[0], ticker="NOPRICE", name="Listed Today Without A Closing Price ETF", comparison_only=True,
+                       **{key: None for key in ETF_CALCULATION_FIELDS}, date_status="unavailable",
+                       period_returns={key: None for key in ETF_PERIOD_FIELDS}))
+    data["comparison_etfs"] = rows + others
+    data["etf_info"] = build_etf_info(data["us"], data["kr"], comparison_etfs=rows + others)
     return data
 
-def build_preview_html():
+
+def large_data(ranked=5800, young=1650, unpriced=50, us_stocks=520):
+    """A synthetic report somewhat larger than every ETF listed in the US and Korea."""
+    from src.main import build_etf_info, ETF_CALCULATION_FIELDS, ETF_PERIOD_FIELDS
+    data = sample_data()
+    base = data["etf_info"]["rows"]
+    recent = [set_sample_period_returns(dict(row, price_start_date="2026-03-02", first_date="2026-03-02", inception="2026-03-02"))
+              for row in base]
+    absent = [dict(row, **{key: None for key in ETF_CALCULATION_FIELDS}, date_status="unavailable",
+                   period_returns={key: None for key in ETF_PERIOD_FIELDS}) for row in base]
+    comparison = [dict(rows[index % len(rows)], ticker="E%04d" % (offset + index), comparison_only=True,
+                       name="Global Semiconductor and Artificial Intelligence Infrastructure %04d ETF" % (offset + index))
+                  for rows, count, offset in ((base, ranked, 0), (recent, young, ranked), (absent, unpriced, ranked + young))
+                  for index in range(count)]
+    data["us"] = [make_stock("US%04d" % number, number=number) for number in range(us_stocks)]
+    data["kr"] = [row for row in data["kr"] if row["asset_type"] != "ETF"]
+    data["new_us"], data["new_kr"] = data["us"][:29], data["kr"][:4]
+    data["comparison_etfs"] = comparison
+    data["etf_info"] = build_etf_info(data["us"], data["kr"], comparison_etfs=comparison)
+    return data
+
+
+def render_sample(data):
     from src.email_layout import render_email
-    return render_email(**preview_data())
+    return render_email(**{key: value for key, value in data.items() if key != "comparison_etfs"})
+
+
+def build_preview_html():
+    return render_sample(preview_data())
 
 def manifest_for(data):
     return {
@@ -186,636 +230,286 @@ def gmail_host_html(html_source):
         html_source, count=1, flags=re.IGNORECASE,
     )
 
+
+VIEWPORTS = (900, 1024, 1280, 1600, 1920)
+HOSTS = ("standalone", "gmail")
+# A systematic mistake would repeat in more than 100,000 cells; report the first ones and the total.
+PROBLEM_LIST = r"""
+ const problems=[];let problemCount=0;
+ const report=text=>{problemCount++;if(problems.length<40)problems.push(text);};
+"""
+
 LAYOUT_CHECK = r"""expected => {
- const viewport=window.innerWidth,tolerance=1.5,problems=[];
- const specs=[
-   ["us","us",2,13],["kr","kr",2,13],
-   ["new","new-kr",2,12,"KR"],["new","new-us",2,12,"US"],
-   ["etf","returns",2,19]
- ];
- const getRows=id=>{
-   const table=document.getElementById(id);
-   return table?Array.from(table.tBodies).flatMap(body=>Array.from(body.rows)):[];
- };
- const all=[],counts={};
+ __PROBLEM_LIST__
+ const viewport=window.innerWidth,tolerance=1.5;
+ const stock=["No.","국가","티커","종목명","업종·투자분야","구분","시총·AUM(원화)","최근가격","ATH가격",
+   "ATH 괴리율","전일 등락률","누적일수","지수"];
+ const wantedHeadings={returns:["No","국가","티커","종목명","연환산","연초","1년","2년","3년","10년","누적",
+   "누적년수","시총","설립일","수익률기준일","최초가","최근가","업종,투자","운용방식"],
+   "new-kr":stock.slice(0,-1),"new-us":stock.slice(0,-1),kr:stock,us:stock};
+ const newOf=country=>expected.new.filter(value=>value.startsWith(country+":")).map(value=>value.slice(3));
+ const wantedRows={returns:expected.etf,"new-kr":newOf("KR"),"new-us":newOf("US"),kr:expected.kr,us:expected.us};
+ const present=id=>id.startsWith("new-")?expected.new.length>0:wantedRows[id].length>0;
+ const order=["returns","new-kr","new-us","kr","us"].filter(present);
+ const actualOrder=Array.from(document.querySelectorAll("table.data-table")).map(table=>table.id);
+ if(JSON.stringify(actualOrder)!==JSON.stringify(order))
+   report("Report tables must be complete and ordered ETF, Korean new, US new, Korean ATH, US ATH: "+actualOrder.join(","));
  if(document.documentElement.scrollWidth>viewport+tolerance)
-   problems.push("Document overflow: "+document.documentElement.scrollWidth+" > "+viewport);
- for(const [key,id,tickerColumn,cellCount,country] of specs){
-   const rows=getRows(id),wanted=key==="new"?expected.new.filter(ticker=>ticker.startsWith(country+":")):expected[key];
+   report("Document overflow: "+document.documentElement.scrollWidth+" > "+viewport);
+ const section=document.getElementById("etf");
+ const etfTitles=Array.from(document.querySelectorAll(".section > h2")).filter(node=>node.textContent.trim().startsWith("ETF"));
+ if(etfTitles.length!==1||etfTitles[0]!==section?.querySelector("h2")||
+    etfTitles[0].textContent.trim()!=="ETF 연평균수익률 비교 <높은순>")
+   report("The report must have one ETF section with the exact high-return ranking title");
+ if(present("returns")&&document.getElementById("returns")?.parentElement!==section)
+   report("The ETF ranking table must be inside its section");
+ if(document.body.textContent.includes("첨부"))report("Attachment-related copy remains");
+ // Exact prices on hover carry no thousands separators.
+ const clippedWithoutTitle=cell=>cell.scrollWidth>cell.clientWidth&&
+   ![cell.textContent.trim(),cell.textContent.trim().replace(/,/g,"")].some(text=>(cell.title||"").includes(text));
+ const separated=style=>Math.abs(parseFloat(style.borderRightWidth)-1)<=.01&&style.borderRightStyle==="solid"&&
+   style.borderRightColor==="rgb(0, 0, 0)";
+ const oneLine=style=>style.whiteSpace==="nowrap"&&style.overflowX==="hidden"&&style.textOverflow==="ellipsis";
+ const etfRight=new Set([0,4,5,6,7,8,9,10,11,12,15,16]),etfCenter=new Set([1,13,14,18]);
+ const stockRight=new Set([0,6,7,8,9,10,11]),stockCenter=new Set([1]);
+ const counts={},numbering={};let cells=0,shortened=0;
+ for(const id of order){
    const table=document.getElementById(id);
-   if(table&&id!=="returns"){
-     const headings=Array.from(table.querySelectorAll("thead th")).map(cell=>cell.textContent.trim());
-     if(headings.length!==cellCount||
-        JSON.stringify(headings.slice(7,10))!==JSON.stringify(["최근가격","ATH가격","ATH 괴리율"]))
-       problems.push(id+" must place recent price and ATH price immediately before the ATH gap");
-   }
-   if(table&&table.querySelector("th")?.textContent.trim()!==(id==="returns"?"No":"No."))
-     problems.push(id+" is missing the No. heading");
-   if(table&&getComputedStyle(table).tableLayout!=="fixed")
-     problems.push(id+" must use fixed column widths for bounded ellipses");
-   for(const heading of table?.querySelectorAll("thead th")||[]){
-     if(getComputedStyle(heading).textAlign!=="center")
-       problems.push(id+" column heading must be centered: "+heading.textContent.trim());
-     if(Math.abs(parseFloat(getComputedStyle(heading).fontSize)-11.05)>.01)
-       problems.push(id+" column heading must use 85% of its former 13px font");
-     const clip=heading.querySelector(".cl");
-     if(!clip||clip.textContent!==heading.textContent||getComputedStyle(heading).whiteSpace!=="nowrap")
-       problems.push(id+" heading must retain its full text in a one-line ellipsis container");
-   }
-   const tickers=rows.map(row=>{
-     const cell=row.cells[tickerColumn],link=cell&&cell.querySelector("a");
-     if(!link){problems.push(id+" is missing a ticker link");return "";}
-     const ticker=link.textContent.trim();
-     if(key==="new"){
-       const label=row.cells[1]?.querySelector("img")?.alt||"";
-       if(!["성조기","태극기"].includes(label))
-         problems.push("New-security flag lacks a recognizable country label");
-       if((label==="성조기"?"US":"KR")!==country)
-         problems.push(id+" contains a security from the wrong country");
-       return (label==="성조기"?"US":"KR")+":"+ticker;
-     }
-     return ticker;
+   if(!table)continue;
+   const isEtf=id==="returns",wanted=wantedRows[id],size=wantedHeadings[id].length;
+   if(getComputedStyle(table).tableLayout!=="fixed")report(id+" must use fixed column widths for bounded ellipses");
+   const headings=Array.from(table.querySelectorAll("thead th"));
+   if(JSON.stringify(headings.map(cell=>cell.textContent))!==JSON.stringify(wantedHeadings[id]))
+     report(id+" headings differ from the requested order and compact wording");
+   headings.forEach((cell,column)=>{
+     const style=getComputedStyle(cell);
+     if(style.textAlign!=="center"||!oneLine(style)||Math.abs(parseFloat(style.fontSize)-11.05)>.01||
+        !cell.title.startsWith(cell.textContent)||clippedWithoutTitle(cell))
+       report(id+" heading must be centered, on one line and keep its text and font: "+cell.textContent);
+     if(column<size-1&&!separated(style))report(id+" heading requires a black vertical separator: "+cell.textContent);
+     if(isEtf&&column===4&&(style.backgroundColor!=="rgb(118, 85, 27)"||style.color!=="rgb(255, 255, 255)"))
+       report("The annualized return heading must use the highlighted background");
    });
-   if(key==="new"){
-     counts.new=counts.new||{expected:0,visible:0};
-     counts.new.expected+=wanted.length;counts.new.visible+=rows.length;
-   }else counts[key]={expected:wanted.length,visible:rows.length};
+   const width=table.getBoundingClientRect().width;
+   const rows=Array.from(table.tBodies).flatMap(body=>Array.from(body.rows));
+   const tickers=rows.map(row=>row.cells[2]?.querySelector("a")?.textContent.trim()||"");
    if(JSON.stringify(tickers)!==JSON.stringify(wanted)){
-     const missing=wanted.filter(ticker=>!tickers.includes(ticker));
-     const extra=tickers.filter(ticker=>!wanted.includes(ticker));
-     problems.push(id+" ticker/order mismatch; missing="+missing.join(",")+" extra="+extra.join(","));
+     const shown=new Set(tickers),needed=new Set(wanted);
+     report(id+" ticker/order mismatch; missing="+wanted.filter(value=>!shown.has(value)).slice(0,20).join(",")+
+       " extra="+tickers.filter(value=>!needed.has(value)).slice(0,20).join(","));
    }
-   if(new Set(tickers).size!==tickers.length)
-     problems.push(id+" contains duplicate securities");
+   counts[id]={expected:wanted.length,visible:rows.length};
+   numbering[id]={count:rows.length,first:rows[0]?.cells[0].textContent||null,
+     last:rows[rows.length-1]?.cells[0].textContent||null,sequence_valid:true};
+   const flagNames=isEtf?["성조기","태극기"]:[id.endsWith("us")?"성조기":"태극기"],seen=new Set();
    rows.forEach((row,index)=>{
-     if(row.cells.length!==cellCount)
-       problems.push(id+" row "+index+" has "+row.cells.length+" cells, expected "+cellCount);
-     if(row.cells[0]?.textContent.trim()!==String(index+1))
-       problems.push(id+" row "+index+" has a missing or incorrect No.");
-     const flag=row.cells[1]?.querySelector("img");
-     if(!flag||!flag.complete||!flag.naturalWidth)
-       problems.push(id+" row "+index+" has a missing/broken country flag");
-   });
-   all.push(...rows);
- }
- const returns=document.getElementById("returns"),etfSection=document.getElementById("etf");
- const dataTables=Array.from(document.querySelectorAll("table.data-table"));
- const etfHeadings=Array.from(document.querySelectorAll(".section > h2"))
-   .filter(heading=>heading.textContent.trim().startsWith("ETF 연평균수익률 비교"));
- if(etfHeadings.length!==1||etfHeadings[0]!==etfSection?.querySelector("h2")||
-    etfHeadings[0].textContent.trim()!=="ETF 연평균수익률 비교 <높은순>")
-   problems.push("The report must have one ETF section with the exact high-return ranking title");
- if(document.querySelectorAll(".etf-comparison").length!==(returns?1:0)||
-    (returns&&!etfSection?.contains(returns)))
-   problems.push("The report must have one ETF ranking table inside its section when eligible ETFs exist");
- const newIds=["new-kr","new-us"],newTables=newIds.map(id=>document.getElementById(id)).filter(Boolean);
- if(expected.new.length&&newIds.some(id=>document.querySelectorAll("#"+id).length!==1))
-   problems.push("A nonempty new-security report must contain exactly one table for each country");
- if(document.getElementById("new")||Array.from(document.querySelectorAll(".new-table")).some(table=>!newIds.includes(table.id)))
-   problems.push("New securities must use separate Korean and US tables");
- if(returns&&dataTables[0]!==returns)
-   problems.push("ETF returns must be the first data table after the report heading and summary");
- for(const table of [...newTables,document.getElementById("kr"),document.getElementById("us")].filter(Boolean))
-   if(returns&&!(returns.compareDocumentPosition(table)&Node.DOCUMENT_POSITION_FOLLOWING))
-     problems.push("ETF returns must precede both new-security lists and both country stock tables");
- if(newTables.length===2&&!(newTables[0].compareDocumentPosition(newTables[1])&Node.DOCUMENT_POSITION_FOLLOWING))
-   problems.push("The Korean new-security table must precede the US table");
- const allNew=newIds.flatMap(id=>getRows(id).map(row=>(id==="new-kr"?"KR:":"US:")+row.cells[2]?.textContent.trim()));
- if(JSON.stringify(allNew)!==JSON.stringify(expected.new))
-   problems.push("The combined new-security inventory or country order differs from the manifest");
- const allHeaders=Array.from(document.querySelectorAll("th")).map(cell=>cell.textContent).join(" ");
- if(allHeaders.includes("현재가"))problems.push("Current-price column remains");
- if(document.body.textContent.includes("첨부"))problems.push("Attachment-related copy remains");
- if(returns){
-   const headings=Array.from(returns.querySelectorAll("thead th")).map(cell=>cell.textContent.trim());
-   const wanted=["No","국가","티커","종목명","연환산","연초","1년","2년","3년","10년","누적",
-     "누적년수","시총","설립일","수익률기준일","최초가","최근가","업종,투자","운용방식"];
-   if(JSON.stringify(headings)!==JSON.stringify(wanted))
-     problems.push("ETF columns must exactly match the requested order and compact headings");
- }
- const number=text=>{
-   const cleaned=String(text||"").replace(/[^\deE.+-]/g,"");
-   return cleaned&&cleaned!=="-"?Number(cleaned):NaN;
- };
- const dateIn=cell=>{
-   const labels=[cell?.getAttribute("title")||"",...Array.from(cell?.querySelectorAll("[title]")||[]).map(node=>node.title)];
-   const found=labels.join(" ").match(/\d{4}-\d{2}-\d{2}/);
-   return found?Date.parse(found[0]+"T00:00:00Z"):NaN;
- };
- const priceTitles=cell=>[cell?.getAttribute("title")||"",...Array.from(cell?.querySelectorAll("[title]")||[]).map(node=>node.title)];
- const exactPriceIn=cell=>{
-   const values=priceTitles(cell).map(title=>title.match(/정확값\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/)).filter(Boolean).map(match=>Number(match[1]));
-   return values.length&&values.every(value=>Number.isFinite(value)&&value===values[0])?values[0]:NaN;
- };
- let previousLifetime=Infinity;
- getRows("returns").forEach((row,index)=>{
-   const colors=[];
-   for(const [column,cls] of [[6,"p1"],[7,"p2"],[8,"p3"],[9,"p10"]]){
-     const cell=row.cells[column];
-     if(!cell||!cell.classList.contains(cls))
-       problems.push("ETF "+index+" is missing "+cls+" on the correct return column");
-     if(cell)colors.push(getComputedStyle(cell).color);
-   }
-   if(new Set(colors).size!==4)problems.push("ETF "+index+" return colors are not distinct");
-   const lifetime=number(row.cells[4]?.textContent);
-   const years=number(row.cells[11]?.textContent);
-   if(!Number.isFinite(lifetime)||lifetime>previousLifetime)
-     problems.push("ETF lifetime CAGR must be finite and sorted descending");
-   if(!Number.isFinite(years)||years<0)
-     problems.push("ETF displayed elapsed years must be nonnegative");
-   const initial=exactPriceIn(row.cells[15]),latest=exactPriceIn(row.cells[16]);
-   for(const [column,exact] of [[15,initial],[16,latest]]){
-     const cell=row.cells[column],visible=cell?.textContent.trim()||"",shown=number(visible);
-     const serializationTolerance=Math.max(1e-12,Math.abs(exact)*5e-12);
-     const fractionalInitial=column===15&&(exact<1||
-       (Math.abs(exact-1)<=serializationTolerance&&visible==="1.00"));
-     const format=fractionalInitial?{useGrouping:true,minimumFractionDigits:2,maximumFractionDigits:2}:
-       {useGrouping:true,maximumFractionDigits:0};
-     // Titles retain 12 significant digits. A rounded sub-unit initial price
-     // must retain two visible places; compare within half a cent rather than
-     // imposing JavaScript's midpoint rounding on Python's formatter.
-     const correctValue=fractionalInitial?
-       Math.abs(shown-exact)<=.005+serializationTolerance:
-       Number.isInteger(shown)&&shown>=Math.trunc(exact-serializationTolerance)&&shown<=Math.trunc(exact+serializationTolerance);
-     if(!Number.isFinite(exact)||exact<=0||!Number.isFinite(shown)||shown<0||
-        visible!==shown.toLocaleString("en-US",format)||!correctValue)
-       problems.push("ETF "+index+" initial prices below 1 must show two decimals; other prices must omit decimals, use comma grouping, and retain exact title values");
-     const title=priceTitles(cell).join(" ");
-     if(!/정확값\s+/.test(title)||!/\b(?:USD|KRW)\b/.test(title)||!/(?:Yahoo|네이버)/.test(title))
-       problems.push("ETF "+index+" price title must preserve the exact value, currency and provider basis");
-   }
-   const cumulative=number(row.cells[10]?.textContent);
-   // Prices carry 12 significant digits; account only for that bounded
-   // serialization error and the returns' one-decimal display rounding.
-   const cumulativeTolerance=Math.max(.051,(Math.abs(cumulative)+100)*2e-11);
-   if(!(initial>0)||!(latest>0)||!Number.isFinite(cumulative)||
-      Math.abs((latest/initial-1)*100-cumulative)>cumulativeTolerance)
-     problems.push("ETF "+index+" cumulative return does not match its exact starting and latest prices preserved in titles");
-   const start=dateIn(row.cells[15]),end=dateIn(row.cells[16]);
-   const inceptionText=row.cells[13]?.textContent.trim()||"";
-   const knownInception=/^\d{4}-\d{2}-\d{2}$/.test(inceptionText);
-   const inception=knownInception?Date.parse(inceptionText+"T00:00:00Z"):NaN;
-   const observedYears=(end-start)/(86400000*365.25);
-   if(!Number.isFinite(observedYears)||observedYears<__ETF_MINIMUM_YEARS__)
-     problems.push("ETF "+index+" must have at least "+__ETF_MINIMUM_YEARS__+" unrounded elapsed years before ranking");
-   if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start||
-      (knownInception&&(!Number.isFinite(inception)||start<inception))||
-      (!knownInception&&!["미확인","-"].includes(inceptionText))||Math.abs(observedYears-years)>.00501)
-     problems.push("ETF "+index+" price dates, inception and elapsed years disagree");
-   if(Number.isFinite(observedYears)&&observedYears>0&&initial>0&&latest>0&&
-      Math.abs((Math.pow(latest/initial,1/observedYears)-1)*100-lifetime)>
-        Math.max(.051,(Math.abs(lifetime)+100)*2e-11/observedYears))
-     problems.push("ETF "+index+" lifetime CAGR does not match its exact prices and dated interval");
-   for(const [column,period] of [[6,1],[7,2],[8,3],[9,10]])
-     if(Number.isFinite(number(row.cells[column]?.textContent))&&observedYears+.004<period)
-       problems.push("ETF "+index+" reports a "+period+"-year return before that much price history exists");
-   previousLifetime=lifetime;
- });
- [...getRows("us"),...getRows("kr"),...getRows("new-kr"),...getRows("new-us")].forEach(row=>{
-   const ticker=row.cells[2]?.querySelector("a")?.textContent.trim();
-   const recent=exactPriceIn(row.cells[7]),peak=exactPriceIn(row.cells[8]);
-   const gap=number(row.cells[9]?.textContent),flag=row.cells[1]?.querySelector("img")?.alt;
-   const tableId=row.closest?.("table")?.id;
-   const country=tableId==="us"||tableId==="new-us"?"US":
-     tableId==="kr"||tableId==="new-kr"?"KR":
-     flag==="성조기"?"US":flag==="태극기"?"KR":null;
-   if(!Number.isFinite(recent)||recent<=0||!Number.isFinite(peak)||peak<=0||
-      recent>peak*(1+1e-11)||!Number.isFinite(gap)||
-      Math.abs((recent/peak-1)*100-gap)>.05500001)
-     problems.push("ATH prices and displayed gap must use the same exact prices: "+ticker);
-   if(Number.isFinite(recent)&&Number.isFinite(peak)&&recent<peak*(.90-1e-10))
-     problems.push("A displayed ATH candidate is more than ten percent below its audited ATH price: "+ticker);
-   for(const column of [7,8]){
-     const text=row.cells[column]?.textContent.trim()||"";
-     const titles=priceTitles(row.cells[column]).join(" ");
-     const visible=number(text),exact=column===7?recent:peak;
-     const serializationTolerance=Math.max(1e-12,Math.abs(exact)*5e-12);
-     const valid=country==="US"?/^(?:\d{1,3}(?:,\d{3})*|\d+)\.\d{2}$/.test(text)&&
-       Math.abs(visible-exact)<=.005+serializationTolerance:
-       Number.isInteger(visible)&&text===visible.toLocaleString("en-US")&&
-       visible>=Math.trunc(exact-serializationTolerance)&&visible<=Math.trunc(exact+serializationTolerance);
-     if(!country||!valid||!Number.isFinite(visible)||!titles.includes(country==="US"?"USD":"KRW"))
-       problems.push("ATH price display must retain its currency, exact value and country precision: "+ticker);
-   }
-   for(const column of [9,10]){
-     const cell=row.cells[column];
-     if(!cell||getComputedStyle(cell).color!=="rgb(194, 57, 50)")
-       problems.push("ATH/day-change values must be red");
-   }
- });
- const stockBadge=document.querySelector(".stock-table b,.new-table b"),etfBadge=document.querySelector(".stock-table i,.new-table i");
- if(stockBadge&&etfBadge){
-   const signature=el=>{
-     const style=getComputedStyle(el);
-     return style.color+"|"+style.backgroundColor;
-   };
-   if(signature(stockBadge)===signature(etfBadge))
-     problems.push("Stock and ETF badges have identical colors");
- }
- all.forEach((row,index)=>{
-   const box=row.getBoundingClientRect();
-   if(box.left< -tolerance||box.right>viewport+tolerance)
-     problems.push("Row "+index+" exceeds the viewport");
-   const table=row.closest("table"),tableId=table.id,isEtf=tableId==="returns";
-   for(const [column,cell] of Array.from(row.cells).entries()){
-     const style=getComputedStyle(cell),bounds=cell.getBoundingClientRect();
-     if(style.whiteSpace!=="nowrap")
-       problems.push("Row "+index+" must keep every column on one line: "+column);
-     const expectedFont=isEtf&&![13,14].includes(column)?11.05:10.4975;
-     if(Math.abs(parseFloat(style.fontSize)-expectedFont)>.01)
-       problems.push("Row "+index+" font differs from the requested 85% size: "+style.fontSize);
-     if(isEtf&&[13,14].includes(column)&&style.textAlign!=="center")
-       problems.push("ETF date values must be centered in column "+column);
-     if(isEtf&&column===18&&style.textAlign!=="center")
-       problems.push("ETF Active/Passive values must be centered beside the investment area");
-     if(isEtf&&[10,11].includes(column)){
-       const tableWidth=table.getBoundingClientRect().width;
-       if(Math.abs(bounds.width-tableWidth*.051)>tolerance)
-         problems.push("ETF cumulative return and elapsed years must be 15% narrower than the former 6% width: "+column);
-     }
-     if(isEtf&&[4,13,14].includes(column)){
-       const tableWidth=table.getBoundingClientRect().width;
-       const maximum=column===4?.045:column===13?.075:.07;
-       if(bounds.width>tableWidth*maximum+tolerance)
-         problems.push("ETF shortened heading/date column has not been narrowed: "+column);
-     }
-     if(!isEtf&&column===4&&Math.abs(bounds.width-126)>tolerance)
-       problems.push("Row "+index+" industry column must retain the 126px width");
-     if(newIds.includes(tableId)&&column===3){
-       const tableWidth=table.getBoundingClientRect().width;
-       if(Math.abs(bounds.width-tableWidth*.19)>tolerance)
-         problems.push("Row "+index+" new-security name column must use 19% of table width");
-       const previousNameWidth=tableWidth*.54-168;
-       if(previousNameWidth<=0||bounds.width/previousNameWidth<.43||bounds.width/previousNameWidth>.58)
-         problems.push("Row "+index+" new-security name column must be approximately half its previous width");
-     }
-     const aumColumn=isEtf?12:6;
-     if(column===aumColumn&&Math.abs(bounds.width-(isEtf?96:84))>tolerance)
-       problems.push("Row "+index+" AUM column must use the restored 96px ETF or 84px stock/new width");
-     const clip=cell.querySelector(column===3?".nm":".cl,.iwc");
-     if(!clip||clip.textContent!==cell.textContent)
-       problems.push("Row "+index+" must retain the entire field in its ellipsis container: "+column);
-     if(clip){
-       const clipStyle=getComputedStyle(clip),clipBounds=clip.getBoundingClientRect();
-       if(clipStyle.display!=="block"||clipStyle.whiteSpace!=="nowrap"||
-          clipStyle.overflowX!=="hidden"||clipStyle.textOverflow!=="ellipsis")
-         problems.push("Row "+index+" lacks the one-line ellipsis design in column "+column);
-       if(clipBounds.left<bounds.left-tolerance||clipBounds.right>bounds.right+tolerance||
-          clipBounds.top<bounds.top-tolerance||clipBounds.bottom>bounds.bottom+tolerance)
-         problems.push("Row "+index+" ellipsis container exceeds its cell: "+column);
-     }
-     if(column<row.cells.length-1&&
-        (Math.abs(parseFloat(style.borderRightWidth)-1)>.01||style.borderRightStyle!=="solid"||style.borderRightColor!=="rgb(0, 0, 0)")){
-       problems.push("Row "+index+" requires a black vertical separator after column "+column);
-     }
-     const walker=document.createTreeWalker(cell,NodeFilter.SHOW_TEXT);let node;
-     while((node=walker.nextNode())){
-       if(!node.textContent.trim())continue;
-       const range=document.createRange();range.selectNodeContents(node);
-       const rects=Array.from(range.getClientRects()).filter(rect=>rect.width);
-       // Ellipsis can produce visible and hidden rectangles on the same line.
-       if(rects.some(rect=>Math.abs(rect.top-rects[0].top)>tolerance)){
-         problems.push("Row "+index+" wraps a field: "+node.textContent.trim());
+     const label=id+" row "+(index+1);
+     if(row.cells.length!==size){report(label+" has "+row.cells.length+" cells, expected "+size);return;}
+     if(row.cells[0].textContent!==String(index+1)){numbering[id].sequence_valid=false;report(label+" has a missing or incorrect No.");}
+     const flag=row.cells[1].querySelector("img");
+     if(!flag||!flag.complete||!flag.naturalWidth||!flagNames.includes(flag.alt))report(label+" has a missing, broken or wrong country flag");
+     const identity=(flag?.alt||"")+tickers[index];
+     if(seen.has(identity))report(label+" repeats a security: "+tickers[index]);
+     seen.add(identity);
+     const box=row.getBoundingClientRect();
+     if(box.left< -tolerance||box.right>viewport+tolerance)report(label+" exceeds the viewport");
+     if(box.height>42||box.height<8)report(label+" is not one line high: "+box.height);
+     for(let column=0;column<size;column++){
+       const cell=row.cells[column],style=getComputedStyle(cell),bounds=cell.getBoundingClientRect(),where=label+" column "+column;
+       cells++;
+       if(!oneLine(style))report(where+" must stay on one line with an ellipsis");
+       if(clippedWithoutTitle(cell))report(where+" is shortened without its full text on hover: "+cell.textContent);
+       if(cell.scrollWidth>cell.clientWidth)shortened++;
+       const font=isEtf&&column!==13&&column!==14?11.05:10.4975;
+       if(Math.abs(parseFloat(style.fontSize)-font)>.01)report(where+" font differs from the requested 85% size: "+style.fontSize);
+       const right=isEtf?etfRight:stockRight,center=isEtf?etfCenter:stockCenter;
+       const align=right.has(column)?"right":center.has(column)?"center":"left";
+       if(style.textAlign!==align)report(where+" must be aligned "+align);
+       if(style.fontWeight!==(column===2||(isEtf&&column===4)?"700":"400"))
+         report(where+" has the wrong weight: only tickers and the annualized return are bold");
+       if(column<size-1&&!separated(style))report(where+" requires a black vertical separator");
+       if(isEtf){
+         if(column===4&&style.backgroundColor!=="rgb(255, 242, 204)")report(where+" must have the pale yellow background");
+         if((column===10||column===11)&&Math.abs(bounds.width-width*.051)>tolerance)report(where+" must be 5.1% wide");
+         const maximum={4:.045,13:.075,14:.07}[column];
+         if(maximum&&bounds.width>width*maximum+tolerance)report(where+" is wider than its shortened heading allows");
+         if(column===12&&Math.abs(bounds.width-96)>tolerance)report(where+" must keep the 96px AUM width");
+       }else{
+         if(column===4&&Math.abs(bounds.width-126)>tolerance)report(where+" must keep the 126px industry width");
+         if(column===6&&Math.abs(bounds.width-84)>tolerance)report(where+" must keep the 84px AUM width");
+         if((column===9||column===10)&&style.color!=="rgb(194, 57, 50)")report(where+" ATH/day-change values must be red");
+         if(column===3&&id.startsWith("new-")&&Math.abs(bounds.width-width*.19)>tolerance)report(where+" must use 19% of the table width");
        }
-       const intentionalEllipsis=clip&&clip.contains(node);
-       for(const rect of rects)
-         if((!intentionalEllipsis&&(rect.left<bounds.left-tolerance||rect.right>bounds.right+tolerance))||
-            rect.top<bounds.top-tolerance||rect.bottom>bounds.bottom+tolerance)
-           problems.push("Row "+index+" clips text: "+node.textContent.trim());
+       const range=document.createRange();range.selectNodeContents(cell);
+       const text=range.getBoundingClientRect();
+       if(text.height&&(text.top<bounds.top-tolerance||text.bottom>bounds.bottom+tolerance))report(where+" wraps or clips its text vertically");
      }
-   }
-   if(box.height>42)
-     problems.push("Row "+index+" is taller than its single-line content: "+box.height);
- });
- for(const row of document.querySelectorAll(".data-table thead tr")){
-   for(const [column,cell] of Array.from(row.cells).entries()){
-     const clip=cell.querySelector(".cl"),style=getComputedStyle(cell);
-     if(clip){
-       const clipStyle=getComputedStyle(clip),bounds=cell.getBoundingClientRect(),clipBounds=clip.getBoundingClientRect();
-       if(clipStyle.whiteSpace!=="nowrap"||clipStyle.overflowX!=="hidden"||
-          clipStyle.textOverflow!=="ellipsis"||clipStyle.textAlign!=="center"||
-          clipBounds.left<bounds.left-tolerance||clipBounds.right>bounds.right+tolerance)
-         problems.push("A heading lacks a centered and bounded one-line ellipsis: "+cell.textContent.trim());
-     }
-     if(column<row.cells.length-1&&
-        (Math.abs(parseFloat(style.borderRightWidth)-1)>.01||style.borderRightStyle!=="solid"||style.borderRightColor!=="rgb(0, 0, 0)"))
-       problems.push("A heading requires a black vertical separator: "+cell.textContent.trim());
-   }
+     if(isEtf&&new Set([6,7,8,9].map(column=>getComputedStyle(row.cells[column]).color)).size!==4)
+       report(label+" must use a distinct color for each 1, 2, 3 and 10-year return");
+   });
  }
+ const badge=selector=>{const node=document.querySelector(selector);return node&&getComputedStyle(node);};
+ const stockBadge=badge(".c td b"),etfBadge=badge(".c td i");
+ if(stockBadge&&etfBadge&&stockBadge.color+stockBadge.backgroundColor===etfBadge.color+etfBadge.backgroundColor)
+   report("Stock and ETF badges have identical colors");
  const broken=Array.from(document.images).filter(image=>!image.complete||!image.naturalWidth);
- if(broken.length)problems.push("Broken images: "+broken.map(image=>image.alt).join(","));
- const newNumbering=Object.fromEntries(newIds.map(id=>{
-   const rows=getRows(id),numbers=rows.map(row=>row.cells[0]?.textContent.trim());
-   return [id==="new-kr"?"kr":"us",{count:rows.length,first:numbers[0]||null,last:numbers[numbers.length-1]||null,
-     sequence_valid:numbers.every((value,index)=>value===String(index+1))}];
- }));
- return {
-   viewport,counts,new_country_numbering:newNumbering,
-   etfHeight:Math.round(returns?.getBoundingClientRect().height||0),
-   shellFont:document.querySelector(".shell")?getComputedStyle(document.querySelector(".shell")).fontSize:null,
-   problems
- };
+ if(broken.length)report("Broken images: "+broken.length);
+ return {viewport,counts,cells_checked:cells,shortened_cells:shortened,problemCount,problems,
+   new_country_numbering:{kr:numbering["new-kr"]||null,us:numbering["new-us"]||null}};
 }"""
 
-MARKET_DATE_CHECK = r"""expected => {
- const problems=[],marketDates={},counts={US:0,KR:0};
- const statuses={market_close:0,latest_available:0},actualDates={US:new Set(),KR:new Set()};
- const caption=document.getElementById('etf-market-dates');
- for(const [country,label] of [['KR','한국'],['US','미국']]){
-   const node=caption?.querySelector('[aria-label="'+country+' market date"]');
-   const date=expected[country];
-   marketDates[country]=node?.getAttribute('title')||null;
-   if(!node||!/^\d{4}-\d{2}-\d{2}$/.test(date||'')||
-      node.getAttribute('title')!==date||node.textContent!==label+' 시장 기준일 '+date||
-      !node.getClientRects().length||getComputedStyle(node).visibility!=='visible')
-     problems.push(country+' market date must be visibly labeled and match its audit');
- }
- for(const row of document.querySelectorAll('#returns tbody tr')){
-   const flag=row.cells[1]?.querySelector('img');
-   const country=flag?.alt==='성조기'?'US':flag?.alt==='태극기'?'KR':null;
-   const cell=row.cells[16];
-   const titles=[cell?.getAttribute('title')||'',...Array.from(cell?.querySelectorAll('[title]')||[]).map(node=>node.title)];
-   const dates=titles.map(title=>title.match(/\d{4}-\d{2}-\d{2}/)?.[0]).filter(Boolean);
-   const actual=dates[0],anchor=expected[country],dateCell=row.cells[14];
-   const shortDate=actual?.slice(2),status=actual===anchor?'market_close':'latest_available';
-   const label=status==='market_close'?'시장 기준일 시세':'이전 가능 시세일';
-   const detail=actual+' · '+label+' · 시장 기준일 '+anchor;
-   const clip=dateCell?.querySelector('.cl');
-   if(!country||dates.length<2||dates.some(date=>date!==actual)||!anchor||actual>anchor||
-      !Number.isFinite(Date.parse(actual+'T00:00:00Z'))||
-      dateCell?.textContent!==shortDate||dateCell?.getAttribute('title')!==detail||
-      clip?.getAttribute('title')!==shortDate+' · '+detail)
-     problems.push('ETF '+row.cells[2]?.textContent.trim()+' actual return date or fallback label is invalid or future-dated');
-   if(country){counts[country]++;actualDates[country].add(actual);statuses[status]++;}
- }
- return {market_dates:marketDates,etfs_checked:counts,date_status_counts:statuses,
-         actual_return_dates:Object.fromEntries(Object.entries(actualDates).map(([country,dates])=>[country,Array.from(dates).sort()])),problems};
-}"""
-
-PERIOD_RETURN_CHECK = r"""proof => {
- const problems=[],records=new Map();let checked=0,missing=0;
- const numeric=text=>{
-   const cleaned=String(text||'').replace(/[^\deE.+-]/g,'');
-   return cleaned&&cleaned!=='-'?Number(cleaned):NaN;
- };
- const iso=date=>date.toISOString().slice(0,10);
+# Recalculate every displayed value in the browser from the audited prices, dates and evidence.
+DATA_CHECK = r"""payload => {
+ __PROBLEM_LIST__
+ const proof=JSON.parse(payload),records=new Map(),universe=new Set(proof.comparison_universe);
+ const red="rgb(194, 57, 50)",ink="rgb(23, 38, 61)",up="rgb(192, 72, 64)",down="rgb(40, 98, 166)",flat="rgb(82, 103, 125)";
+ const statuses={market_close:0,latest_available:0,unavailable:0},styles={Active:0,Passive:0,"미확인":0};
+ const day=text=>Date.parse(text+"T00:00:00Z"),isDate=text=>/^\d{4}-\d{2}-\d{2}$/.test(text||"")&&Number.isFinite(day(text));
+ const finite=value=>typeof value==="number"&&Number.isFinite(value);
+ const shownNumber=text=>/^-?\d[\d,]*(?:\.\d+)?$/.test(text)?Number(text.replace(/,/g,"")):NaN;
+ const same=(actual,exact)=>Math.abs(actual-exact)<=Math.max(1e-300,Math.abs(exact)*5.1e-12);
+ const oneDecimal=(text,exact)=>/^-?\d+\.\d$/.test(text)&&Math.abs(Number(text)-exact)<=.05+Math.max(1e-9,Math.abs(exact)*1e-11);
+ const yearsOf=record=>(day(record.price_end_date)-day(record.price_start_date))/(86400000*365.25);
  const targetFor=(end,key)=>{
-   const year=Number(end.slice(0,4)),month=Number(end.slice(5,7)),day=Number(end.slice(8,10));
-   if(key==='ytd')return (year-1)+'-12-31';
-   const targetYear=year-Number(key.slice(0,-1));
-   const lastDay=new Date(Date.UTC(targetYear,month,0)).getUTCDate();
-   return iso(new Date(Date.UTC(targetYear,month-1,Math.min(day,lastDay))));
+   const [year,month,date]=end.split("-").map(Number);
+   if(key==="ytd")return (year-1)+"-12-31";
+   const target=year-Number(key.slice(0,-1)),last=new Date(Date.UTC(target,month,0)).getUTCDate();
+   return new Date(Date.UTC(target,month-1,Math.min(date,last))).toISOString().slice(0,10);
  };
- if(proof.version!==3)problems.push('ETF return evidence must use version 3');
- for(const record of proof.etfs||[])records.set(record.country+':'+record.ticker,record);
- for(const row of document.querySelectorAll('#returns tbody tr')){
-   const country=row.cells[1]?.querySelector('img')?.alt==='성조기'?'US':'KR';
-   const ticker=row.cells[2]?.querySelector('a')?.textContent.trim();
-   const record=records.get(country+':'+ticker);
-   if(!record){problems.push('Missing ETF period evidence for '+country+':'+ticker);continue;}
-   for(const [key,column,field] of [['ytd',5,'return_ytd'],['1y',6,'return1y'],['2y',7,'return2y'],['3y',8,'return3y'],['10y',9,'return10y']]){
-     const value=record.period_returns?.[key],visible=numeric(row.cells[column]?.textContent);
-     const target=targetFor(record.price_end_date,key);
-     const required=record.price_start_date<=target;
-     if(value==null){
-       missing++;
-       if(required||record[field]!=null||row.cells[column]?.textContent.trim()!=='-')
-         problems.push(ticker+' '+key+' is missing available cumulative-return evidence');
-       continue;
-     }
-     checked++;
-     const ratio=(value.end_price/value.start_price-1)*100;
-     const exactTolerance=Math.max(1e-9,Math.abs(ratio)*1e-11);
-     if(!required||value.target_date!==target||value.start_date>target||value.start_date<record.price_start_date||
-        value.end_date!==record.price_end_date||value.start_date>=value.end_date||
-        !Number.isFinite(value.start_price)||value.start_price<=0||
-        !Number.isFinite(value.end_price)||value.end_price<=0||
-        Math.abs(value.end_price-record.latest_adjusted_price)>Math.max(1e-12,Math.abs(value.end_price)*1e-12)||
-        !Number.isFinite(value.return_pct)||Math.abs(ratio-value.return_pct)>exactTolerance||
-        !Number.isFinite(record[field])||Math.abs(record[field]-ratio)>.050000001||
-        !Number.isFinite(visible)||Math.abs(visible-ratio)>.050000001)
-       problems.push(ticker+' '+key+' must show the simple price-ratio cumulative return at its actual dates');
-   }
- }
- return {periods_checked:checked,unavailable_periods:missing,problems};
-}"""
-
-
-MANAGEMENT_STYLE_CHECK = r"""proof => {
- const problems=[],records=new Map(),counts={Active:0,Passive:0,'미확인':0},comparisonKeys=[];
- let subunitPrices=0,boldCagrs=0;
- const yearsOf=record=>(Date.parse(record.price_end_date+'T00:00:00Z')-
-   Date.parse(record.price_start_date+'T00:00:00Z'))/(86400000*365.25);
- for(const record of proof.etfs||[]){
-   const style=record.management_style,source=record.management_style_source,
-         url=record.management_style_url,evidence=record.management_style_evidence,
-         verified=record.management_style_verified;
-   const identity=record.country+':'+record.ticker;
-   if(records.has(identity))problems.push('Duplicate ETF management-style audit: '+identity);
+ if(proof.version!==3)report("ETF evidence must use version 3");
+ for(const record of proof.etfs){
+   const identity=record.country+":"+record.ticker,style=record.management_style;
+   if(records.has(identity))report("Duplicate ETF audit: "+identity);
    records.set(identity,record);
-   if(typeof record.in_ath_report!=='boolean'||typeof record.in_comparison_universe!=='boolean'||
-      (!record.in_ath_report&&!record.in_comparison_universe))
-     problems.push('ETF audit must explicitly identify its ATH and comparison membership: '+identity);
-   if(record.in_comparison_universe)comparisonKeys.push(identity);
-   const nonempty=value=>typeof value==='string'&&value.trim().length>0;
-   if(!Object.hasOwn(counts,style)||!nonempty(source)||typeof verified!=='boolean'){
-     problems.push('ETF '+record.ticker+' lacks explicit management-style provenance');continue;
-   }
-   counts[style]++;
-   if(style==='미확인'){
-     if(url!=null||evidence!=null||verified)
-       problems.push('Unknown ETF strategy must not claim verified Active/Passive evidence: '+record.ticker);
-   }else if(!nonempty(evidence)||!nonempty(url)||!/^https:\/\/[^\s/]+(?:\/|$)/.test(url)){
-     problems.push('Known ETF strategy requires a retained source URL and explicit evidence: '+record.ticker);
-   }
+   if(typeof record.in_ath_report!=="boolean"||record.in_comparison_universe!==universe.has(identity)||
+      (!record.in_ath_report&&!record.in_comparison_universe))report("ETF audit membership is inconsistent: "+identity);
+   if(!(style in styles)||!record.management_style_source||typeof record.management_style_verified!=="boolean")
+     report("ETF lacks explicit management-style provenance: "+identity);
+   else if(style==="미확인"?record.management_style_url!=null||record.management_style_evidence!=null||record.management_style_verified:
+           !record.management_style_evidence||!/^https:\/\/[^\s/]+(?:\/|$)/.test(record.management_style_url||""))
+     report("ETF management style and its evidence disagree: "+identity);
  }
- if(!Array.isArray(proof.comparison_universe)||
-    JSON.stringify(proof.comparison_universe)!==JSON.stringify(comparisonKeys.sort()))
-   problems.push('ETF comparison universe must match its complete audit membership');
- const eligible=Array.from(records).filter(([,record])=>record.in_comparison_universe&&
-   record.date_status!=='unavailable'&&typeof record.lifetime_cagr==='number'&&
-   Number.isFinite(record.lifetime_cagr)&&yearsOf(record)>=__ETF_MINIMUM_YEARS__);
- const eligibleRecords=new Map(eligible);
- const expectedCagrs=eligible.map(([,record])=>record.lifetime_cagr).sort((a,b)=>b-a);
- const cagrHeader=document.querySelector('#returns thead th.cagr');
- if(eligible.length&&(!cagrHeader||getComputedStyle(cagrHeader).backgroundColor!=='rgb(118, 85, 27)'||
-    getComputedStyle(cagrHeader).color!=='rgb(255, 255, 255)'))
-   problems.push('The annualized return heading must use the highlighted background');
- const displayedCagrs=[],displayedKeys=new Set();
- for(const row of document.querySelectorAll('#returns tbody tr')){
-   const label=row.cells[1]?.querySelector('img')?.alt,country=label==='성조기'?'US':label==='태극기'?'KR':null;
-   const ticker=row.cells[2]?.querySelector('a')?.textContent.trim(),identity=country+':'+ticker;
-   const record=eligibleRecords.get(identity);
-   if(!record){
-     problems.push('Displayed ETF must have calculable CAGR and at least '+__ETF_MINIMUM_YEARS__+' unrounded elapsed years: '+ticker);
+ for(const [country,label] of [["KR","한국"],["US","미국"]]){
+   const node=document.querySelector('#etf-market-dates [aria-label="'+country+' market date"]'),date=proof.market_dates[country];
+   if(!node||!isDate(date)||node.title!==date||node.textContent!==label+" 시장 기준일 "+date||
+      !node.getClientRects().length||getComputedStyle(node).visibility!=="visible")
+     report(country+" market date must be visibly labeled and match its audit");
+ }
+ const displayed=[],groups=[[],[],[]];let periods=0,missing=0,subunit=0;
+ const checkPrice=(cell,record,initial,name)=>{
+   const exact=initial?record.initial_adjusted_price:record.latest_adjusted_price;
+   const title=/^(\S+) (USD|KRW) · (\d{4}-\d{2}-\d{2}) · (.+)$/.exec(cell.title)||[],shown=shownNumber(cell.textContent);
+   if(!same(Number(title[1]),exact)||title[2]!==(record.country==="US"?"USD":"KRW")||
+      title[3]!==(initial?record.price_start_date:record.price_end_date)||
+      !(record.price_basis.startsWith("네이버")?/^네이버 /:/^Yahoo /).test(title[4]||""))
+     report(name+" must keep its exact price, currency, date and basis on hover");
+   const small=initial&&exact<1,format=small?{minimumFractionDigits:2,maximumFractionDigits:2}:{maximumFractionDigits:0};
+   if(cell.textContent!==shown.toLocaleString("en-US",format)||(small?Math.abs(shown-exact)>.005+1e-9:shown!==Math.trunc(exact)))
+     report(name+" shows "+cell.textContent+" for "+exact);
+   if(getComputedStyle(cell).color!==(small?red:ink))report(name+" only an initial price below 1 may be red");
+   if(small)subunit++;
+ };
+ const checkColor=(cell,name)=>{
+   const value=shownNumber(cell.textContent),color=getComputedStyle(cell).color;
+   if(color!==(value>0?up:value<0?down:flat))report(name+" has the wrong direction color");
+ };
+ for(const row of document.querySelectorAll("#returns tbody tr")){
+   const country={"성조기":"US","태극기":"KR"}[row.cells[1].querySelector("img")?.alt],link=row.cells[2].querySelector("a");
+   const identity=country+":"+link?.textContent.trim(),record=records.get(identity),text=column=>row.cells[column].textContent;
+   if(!record||!universe.has(identity)){report("Displayed ETF is outside the audited comparison: "+identity);continue;}
+   displayed.push(identity);statuses[record.date_status]++;styles[record.management_style]++;
+   if(!/^https:\/\/(?:m\.stock\.naver\.com\/(?:domestic|worldstock)\/(?:stock|etf)\/[A-Za-z0-9._-]+(?:\/total)?|finance\.yahoo\.com\/quote\/[A-Za-z0-9.%-]+\/?)$/.test(link.href))
+     report(identity+" does not open its own quote page: "+link.href);
+   if(text(18)!==record.management_style||(record.management_style!=="미확인"&&
+      [record.management_style_source,record.management_style_evidence,record.management_style_url,
+       record.management_style_verified?"공식자료 확인":"공식자료 미확인"].some(part=>!row.cells[18].title.includes(part))))
+     report(identity+" management style or its evidence differs from the audit");
+   if(!isDate(text(13))&&!["미확인","-"].includes(text(13)))report(identity+" inception is not a date: "+text(13));
+   if(record.date_status==="unavailable"){
+     groups[2].push(0);
+     if([4,5,6,7,8,9,10,11,15,16].some(column=>text(column)!=="-"||row.cells[column].title)||text(14)!=="미확인")
+       report(identity+" has no verified price but shows a value");
      continue;
    }
-   if(!Number.isFinite(record.lifetime_years)||Math.abs(yearsOf(record)-record.lifetime_years)>1e-12)
-     problems.push('Displayed ETF elapsed years do not match its actual price dates: '+ticker);
-   if(displayedKeys.has(identity))problems.push('Duplicate ETF in the ranking: '+ticker);
-   displayedKeys.add(identity);displayedCagrs.push(record.lifetime_cagr);
-   const cell=row.cells[18],style=record.management_style;
-   let detail=style+' · '+record.management_style_source+' · '+(record.management_style_evidence||'분류 근거 없음')+
-       ' · '+(record.management_style_verified?'공식자료 확인':'공식자료 미확인');
-   if(record.management_style_url)detail+=' · '+record.management_style_url;
-   if(cell?.textContent!==style||cell?.getAttribute('title')!==detail||
-      cell?.querySelector('.cl')?.getAttribute('title')!==style+' · '+detail)
-     problems.push('Displayed ETF management style or source differs from its audit: '+ticker);
-   for(const column of [4,5,6,7,8,9,10]){
-     const metricCell=row.cells[column],clip=metricCell?.querySelector('.cl'),value=clip?.querySelector('b');
-     const weight=column===4?'700':'400';
-     if(!value||!value.textContent.trim()||value.textContent!==metricCell.textContent||
-        getComputedStyle(metricCell).fontWeight!==weight||getComputedStyle(clip).fontWeight!==weight||
-        getComputedStyle(value).fontWeight!==weight)
-       problems.push('Only the lifetime CAGR return column must be bold: '+ticker+' column '+column);
-     else if(column===4)boldCagrs++;
-     if(column===4&&getComputedStyle(metricCell).backgroundColor!=='rgb(255, 242, 204)')
-       problems.push('The annualized return values must have the pale yellow background: '+ticker);
+   const start=record.price_start_date,end=record.price_end_date,anchor=proof.market_dates[country],years=yearsOf(record);
+   const initial=record.initial_adjusted_price,latest=record.latest_adjusted_price;
+   if(!isDate(start)||!isDate(end)||start>=end||end>anchor||record.date_status!==(end===anchor?"market_close":"latest_available")||
+      !(initial>0)||!(latest>0)||!finite(record.lifetime_years)||Math.abs(record.lifetime_years-years)>1e-12){
+     report(identity+" has invalid audited prices or dates");continue;
    }
-   const initial=record.initial_adjusted_price,initialCell=row.cells[15],latestCell=row.cells[16];
-   const expectedSmall=typeof initial==='number'&&Number.isFinite(initial)&&initial>0&&initial<1;
-   const smallPrices=Array.from(initialCell?.querySelectorAll('.initial-price-small')||[]);
-   const initialPaint=expectedSmall?smallPrices[0]:(initialCell?.querySelector('.cl')||initialCell);
-   const latestPaint=latestCell?.querySelector('.cl')||latestCell;
-   if(expectedSmall)subunitPrices++;
-   if(smallPrices.length!==(expectedSmall?1:0)||
-      !initialPaint||!latestPaint||
-      (expectedSmall&&smallPrices[0].textContent!==initialCell.textContent)||
-      getComputedStyle(initialPaint).color!==(expectedSmall?'rgb(194, 57, 50)':'rgb(23, 38, 61)')||
-      getComputedStyle(latestPaint).color!=='rgb(23, 38, 61)'||
-      latestCell?.querySelector('.initial-price-small'))
-     problems.push('Only exact initial prices below 1 must show red text: '+ticker);
+   if(text(14)!==end.slice(2)||row.cells[14].title!==end+(end===anchor?"":" · 이전 가능 시세일"))
+     report(identity+" must show its actual price date");
+   if(isDate(text(13))&&text(13)>start)report(identity+" lists prices from before its inception");
+   checkPrice(row.cells[15],record,true,identity+" initial price");
+   checkPrice(row.cells[16],record,false,identity+" latest price");
+   const cumulative=(latest/initial-1)*100,annualized=(Math.pow(latest/initial,1/years)-1)*100,group=years>=__ETF_MINIMUM_YEARS__?0:1;
+   if(!oneDecimal(text(10),cumulative))report(identity+" cumulative return does not follow from its prices");
+   if(!/^\d+\.\d\d년$/.test(text(11))||Math.abs(parseFloat(text(11))-years)>.00501)report(identity+" elapsed years do not follow from its dates");
+   if(group===0?!oneDecimal(text(4),annualized)||Math.abs(record.lifetime_cagr-annualized)>Math.max(1e-7,Math.abs(annualized)*1e-9):text(4)!=="-")
+     report(identity+" annualized return does not follow from its prices and dates");
+   for(const column of [4,5,10])checkColor(row.cells[column],identity+" column "+column);
+   groups[group].push(group===0?record.lifetime_cagr:record.cumulative_growth);
+   for(const [key,column,field] of [["ytd",5,"return_ytd"],["1y",6,"return1y"],["2y",7,"return2y"],["3y",8,"return3y"],["10y",9,"return10y"]]){
+     const value=record.period_returns[key],target=targetFor(end,key),cell=row.cells[column],name=identity+" "+key;
+     if(value==null){
+       missing++;
+       if(start<=target||record[field]!=null||cell.textContent!=="-"||cell.title)report(name+" is missing available cumulative-return evidence");
+       continue;
+     }
+     periods++;
+     const exact=(value.end_price/value.start_price-1)*100,title=/(\d{4}-\d{2}-\d{2}) · (\S+)$/.exec(cell.title)||[];
+     if(start>target||value.target_date!==target||value.start_date>target||value.start_date<start||value.end_date!==end||
+        !(value.start_price>0)||value.end_price!==latest||!oneDecimal(cell.textContent,exact)||
+        title[1]!==value.start_date||!same(Number(title[2]),value.start_price))
+       report(name+" must show the simple price-ratio return and its actual starting price");
+   }
  }
- if(displayedKeys.size!==eligible.length||JSON.stringify(displayedCagrs)!==JSON.stringify(expectedCagrs))
-   problems.push('The ETF table must show every eligible ETF with at least '+__ETF_MINIMUM_YEARS__+' years in descending CAGR order');
- return {audit_counts:counts,displayed_checked:displayedCagrs.length,eligible_count:eligible.length,
-         ranking_counts:{returns:displayedCagrs.length},annualized_bold_checked:boldCagrs,
-         subunit_initial_prices_checked:subunitPrices,problems};
+ if(new Set(displayed).size!==displayed.length||displayed.length!==universe.size)
+   report("The ETF table must show every audited ETF exactly once: "+displayed.length+" of "+universe.size);
+ const kind=identity=>{const record=records.get(identity);return record.date_status==="unavailable"?2:yearsOf(record)>=__ETF_MINIMUM_YEARS__?0:1;};
+ if(displayed.some((identity,index)=>index&&kind(displayed[index-1])>kind(identity)))
+   report("Ranked ETFs must come before younger ETFs, and those before ETFs without a price");
+ if(groups.some(values=>values.some((value,index)=>index&&values[index-1]<value)))
+   report("ETFs must be in descending annualized order, and younger ETFs in descending cumulative order");
+ const intro=Array.from(document.querySelectorAll("#etf > p")).slice(0,2).map(node=>node.textContent),count=value=>value.toLocaleString("en-US")+"개";
+ const koreans=displayed.filter(identity=>identity.startsWith("KR:")).length;
+ if(displayed.length&&(!intro[0].includes("전체 "+count(displayed.length))||
+    !intro[0].includes("한국 "+count(koreans)+" / 미국 "+count(displayed.length-koreans))))
+   report("The ETF introduction must state the displayed counts: "+intro[0]);
+ let first=1;
+ for(const values of groups)if(values.length){
+   const last=first+values.length-1,range="No "+first.toLocaleString("en-US")+(last>first?"~"+last.toLocaleString("en-US"):"")+":";
+   if(!intro[1].includes(range)||!intro[1].includes(count(values.length)))report("The ETF introduction must state the group "+range+" "+intro[1]);
+   first=last+1;
+ }
+ const athShown=[];
+ for(const [id,country] of [["us","US"],["kr","KR"],["new-us","US"],["new-kr","KR"]])
+   for(const row of document.querySelectorAll("#"+id+" tbody tr")){
+     const ticker=row.cells[2].querySelector("a").textContent.trim(),identity=country+":"+ticker,record=records.get(identity);
+     const exact=[7,8].map(column=>Number((/^정확값 (\S+) ·/.exec(row.cells[column].title)||[])[1]));
+     const gap=parseFloat(row.cells[9].textContent),currency=country==="US"?"USD":"KRW";
+     if(!(exact[0]>0)||!(exact[1]>0)||exact[0]>exact[1]*(1+1e-11)||exact[0]<exact[1]*(.90-1e-10)||
+        Math.abs((exact[0]/exact[1]-1)*100-gap)>.05500001)
+       report(id+" ATH prices, gap and the ten-percent limit disagree: "+ticker);
+     for(const [index,column] of [[0,7],[1,8]]){
+       const cell=row.cells[column],shown=shownNumber(cell.textContent);
+       const valid=country==="US"?/^\d{1,3}(?:,\d{3})*\.\d\d$/.test(cell.textContent)&&Math.abs(shown-exact[index])<=.005+Math.abs(exact[index])*5e-12:
+         cell.textContent===Math.trunc(exact[index]).toLocaleString("en-US");
+       if(!valid||!cell.title.includes(" · "+currency+" · "))report(id+" price must keep its currency, exact value and precision: "+ticker);
+     }
+     if(row.cells[5].textContent==="ETF"){
+       if(!id.startsWith("new-"))athShown.push(identity);
+       if(!record?.in_ath_report||!same(exact[0],record.price)||!same(exact[1],record.ath_price))report(id+" ETF price differs from its audit: "+identity);
+     }
+   }
+ const athWanted=proof.etfs.filter(record=>record.in_ath_report).map(record=>record.country+":"+record.ticker);
+ if(JSON.stringify(athShown.sort())!==JSON.stringify(athWanted.sort()))report("The ATH tables must contain exactly the audited ATH ETFs");
+ return {etfs_checked:displayed.length,ranked:groups[0].length,under_minimum_years:groups[1].length,without_price:groups[2].length,
+   periods_checked:periods,unavailable_periods:missing,subunit_initial_prices_checked:subunit,date_status_counts:statuses,
+   management_style_counts:styles,problemCount,problems};
 }"""
 
-
-for _check_name in ("LAYOUT_CHECK", "MANAGEMENT_STYLE_CHECK"):
-    globals()[_check_name] = globals()[_check_name].replace("__ETF_MINIMUM_YEARS__", str(ETF_MINIMUM_YEARS))
-
-
-def cropped_table_image(page, table_id, output, marker):
-    if not page.locator("#" + table_id).count():
-        return
-    page.evaluate("(id)=>document.getElementById(id).scrollIntoView({block:'start'})", table_id)
-    box = page.locator("#" + table_id).bounding_box()
-    if not box:
-        return
-    viewport = page.viewport_size
-    clip = {
-        "x": max(0, box["x"]),
-        "y": max(0, box["y"]),
-        "width": min(box["width"], viewport["width"] - max(0, box["x"])),
-        "height": min(box["height"], 480, viewport["height"] - max(0, box["y"])),
-    }
-    if clip["width"] <= 0 or clip["height"] <= 0:
-        raise AssertionError("Screenshot target lies outside the viewport")
-    png = page.screenshot(path=str(output), clip=clip)
-    print(marker + ":" + base64.b64encode(png).decode("ascii"), flush=True)
-
-
-def save_layout_mismatch(actual, reference, actual_pixels, reference_pixels, output, width, host):
-    """Retain strict pixel-failure evidence so transport regressions are reviewable."""
-    prefix = f"layout-mismatch-{host}-{width}"
-    actual_pixels.save(output / (prefix + "-actual.png"))
-    reference_pixels.save(output / (prefix + "-reference.png"))
-    canvas_size = (max(actual_pixels.width, reference_pixels.width),
-                   max(actual_pixels.height, reference_pixels.height))
-    canvases = []
-    for pixels in (actual_pixels, reference_pixels):
-        canvas = Image.new("RGB", canvas_size, "#ff00ff")
-        canvas.paste(pixels, (0, 0))
-        canvases.append(canvas)
-    difference = ImageChops.difference(*canvases)
-    difference.save(output / (prefix + "-difference.png"))
-    geometry = r"""() => {
-      const bounds=element=>{const r=element.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};};
-      const nodes=Array.from(document.querySelectorAll('.shell,.hero,.summary,.section,.intro,.etf-caption,.notes,.footer,table.data-table'));
-      return {scrollWidth:document.documentElement.scrollWidth,scrollHeight:document.documentElement.scrollHeight,
-        elements:nodes.map(element=>({tag:element.tagName,id:element.id,class:element.className,bounds:bounds(element),
-          firstRow:element.matches('table')&&element.rows.length?bounds(element.rows[0]):null,
-          lastRow:element.matches('table')&&element.rows.length?bounds(element.rows[element.rows.length-1]):null}))};
-    }"""
-    actual_snapshot, reference_snapshot = actual.evaluate(NATIVE_SNAPSHOT), reference.evaluate(NATIVE_SNAPSHOT)
-    mismatches = []
-    for table_id in actual_snapshot:
-        first, second = actual_snapshot[table_id], reference_snapshot.get(table_id, [])
-        if len(first) != len(second):
-            mismatches.append({"table": table_id, "rows": [len(first), len(second)]})
-        for row_index, (actual_row, reference_row) in enumerate(zip(first, second)):
-            for column, (actual_cell, reference_cell) in enumerate(zip(actual_row, reference_row)):
-                for field in ("text", "style", "clipped"):
-                    if actual_cell[field] != reference_cell[field]:
-                        mismatches.append({"table": table_id, "row": row_index, "column": column,
-                                           "field": field, "actual": actual_cell[field], "reference": reference_cell[field]})
-                        if len(mismatches) >= 20:
-                            break
-                if len(mismatches) >= 20:
-                    break
-            if len(mismatches) >= 20:
-                break
-        if len(mismatches) >= 20:
-            break
-    detail = {"actual_size": list(actual_pixels.size), "reference_size": list(reference_pixels.size),
-              "difference_bounds": difference.getbbox(), "actual_geometry": actual.evaluate(geometry),
-              "reference_geometry": reference.evaluate(geometry), "cell_mismatches": mismatches}
-    (output / (prefix + ".json")).write_text(json.dumps(detail, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("LAYOUT_PIXEL_DIFFERENCE:" + json.dumps(detail, ensure_ascii=False), flush=True)
-    if detail["difference_bounds"]:
-        left, top, right, bottom = detail["difference_bounds"]
-        crop_top = max(0, top - 20)
-        crop = (0, crop_top, canvas_size[0], min(canvas_size[1], crop_top + 360))
-        for label, pixels in (("ACTUAL", canvases[0]), ("REFERENCE", canvases[1]), ("DIFFERENCE", difference)):
-            buffer = io.BytesIO()
-            pixels.crop(crop).save(buffer, format="PNG")
-            print("LAYOUT_MISMATCH_IMAGE_" + label + ":" + base64.b64encode(buffer.getvalue()).decode("ascii"), flush=True)
-
-
-NATIVE_SNAPSHOT = r"""() => {
- const properties=["fontFamily","fontSize","fontWeight","fontStyle","lineHeight",
-  "letterSpacing","fontVariantNumeric","textAlign","whiteSpace","paddingTop",
-  "paddingRight","paddingBottom","paddingLeft","color","backgroundColor",
-  "borderTopWidth","borderBottomWidth","borderLeftWidth","borderRightWidth",
-  "borderLeftColor","borderRightColor","borderLeftStyle","borderRightStyle",
-  "overflowX","textOverflow","verticalAlign"];
- const result={};
- for(const id of ["us","kr","new-kr","new-us","returns"]){
-  const table=document.getElementById(id);
-  result[id]=table?Array.from(table.rows).map(row=>Array.from(row.cells).map(cell=>{
-   const style=getComputedStyle(cell);
-   return {tag:cell.tagName,text:cell.textContent.trim(),title:cell.getAttribute("title"),
-    titles:Array.from(cell.querySelectorAll("[title]")).map(element=>element.getAttribute("title")),
-    links:Array.from(cell.querySelectorAll("a")).map(a=>[a.textContent.trim(),a.getAttribute("href")]),
-    flags:Array.from(cell.querySelectorAll("img")).map(img=>[img.getAttribute("src"),img.alt]),
-    clipped:Array.from(cell.querySelectorAll(".cl,.nm,.iwc")).map(element=>{
-     const clippedStyle=getComputedStyle(element);
-     return {text:element.textContent,style:Object.fromEntries(properties.map(key=>[key,clippedStyle[key]]))};
-    }),
-    style:Object.fromEntries(properties.map(key=>[key,style[key]]))};
-  })):[];
- }
- return result;
-}"""
-
-NATIVE_CONTENT = r"""() => {
- const result={};
- for(const id of ["us","kr","new-kr","new-us","returns"]){
-  const table=document.getElementById(id);
-  result[id]=table?Array.from(table.rows).map(row=>Array.from(row.cells).map(cell=>({
-   tag:cell.tagName,text:cell.textContent.trim(),title:cell.getAttribute("title"),
-   titles:Array.from(cell.querySelectorAll("[title]")).map(element=>element.getAttribute("title")),
-   links:Array.from(cell.querySelectorAll("a")).map(a=>[a.textContent.trim(),a.getAttribute("href")]),
-   flags:Array.from(cell.querySelectorAll("img")).map(img=>[img.getAttribute("src"),img.alt])
-  }))):[];
- }
- return result;
-}"""
-
-NATIVE_FONT_CHECK = r"""() => {
+FONT_CHECK = r"""() => {
  const us=document.querySelector("#us tbody tr"),kr=document.querySelector("#kr tbody tr");
  if(!us||!kr)return {compared:false,all_match:true,measurements:[]};
  const properties=["fontFamily","fontSize","fontWeight","fontStyle","lineHeight","letterSpacing"];
@@ -824,7 +518,7 @@ NATIVE_FONT_CHECK = r"""() => {
   for(const key of [...properties,"fontVariantNumeric"])span.style[key]=style[key];
   Object.assign(span.style,{position:"absolute",visibility:"hidden",whiteSpace:"nowrap",padding:"0",border:"0",margin:"0"});
   span.textContent="Ag0123456789한국";
-  element.appendChild(span);
+  document.body.appendChild(span);
   const bounds=span.getBoundingClientRect();
   const result={style:Object.fromEntries(properties.map(key=>[key,style[key]])),
                 width:bounds.width,height:bounds.height};
@@ -842,160 +536,149 @@ NATIVE_FONT_CHECK = r"""() => {
  return {compared:true,all_match:measurements.every(value=>value.match),measurements};
 }"""
 
+# Every ticker must be the topmost element at its own visible center.
+LINK_CHECK = r"""() => {
+ __PROBLEM_LIST__
+ let checked=0;
+ for(const link of document.querySelectorAll(".data-table tbody td:nth-child(3) a")){
+   if(checked%25===0)link.scrollIntoView({block:"start"});
+   let box=link.getBoundingClientRect();
+   if(box.top<0||box.bottom>window.innerHeight){link.scrollIntoView({block:"center"});box=link.getBoundingClientRect();}
+   const cell=link.closest("td").getBoundingClientRect(),right=Math.min(box.right,cell.right);
+   const target=document.elementFromPoint((box.left+right)/2,(box.top+box.bottom)/2);
+   if(right<=box.left||target?.closest("a")!==link)report("A ticker link has no visible clickable text: "+link.textContent);
+   checked++;
+ }
+ window.scrollTo(0,0);
+ return {checked,problemCount,problems};
+}"""
 
-def verify_actual_display(browser, source, delivery, expected, output, market_dates, market_proof):
-    """Compare native text, links and pixels with the complete accepted source."""
-    from src.email_flags import inline_flag_sources
-    document = inline_flag_sources(delivery)
-    if re.search(r"cid:us-report-|id=['\"]us-display", delivery):
-        raise AssertionError("US delivery must use native HTML text")
-    for host in ("standalone", "gmail"):
-        for width in (900, 1024, 1280, 1600, 1920):
-            original = browser.new_page(viewport={"width":width,"height":1200},device_scale_factor=1)
-            displayed = browser.new_page(viewport={"width":width,"height":1200},device_scale_factor=1)
-            try:
-                original.set_content(gmail_host_html(source) if host=="gmail" else source,wait_until="load")
-                displayed.set_content(gmail_host_html(document) if host=="gmail" else document,wait_until="load")
-                for page in (original,displayed):
-                    page.evaluate("document.fonts.ready")
-                    date_check=page.evaluate(MARKET_DATE_CHECK,market_dates)
-                    period_check=page.evaluate(PERIOD_RETURN_CHECK,market_proof)
-                    strategy_check=page.evaluate(MANAGEMENT_STYLE_CHECK,market_proof)
-                    if date_check["problems"]:
-                        raise AssertionError("; ".join(date_check["problems"]))
-                    if period_check["problems"]:
-                        raise AssertionError("; ".join(period_check["problems"]))
-                    if strategy_check["problems"]:
-                        raise AssertionError("; ".join(strategy_check["problems"]))
-                    if page.evaluate("document.documentElement.scrollWidth>window.innerWidth+1.5"):
-                        raise AssertionError("Actual native delivery overflows the desktop window")
-                    if page.evaluate("Array.from(document.images).some(img=>!img.complete||!img.naturalWidth)"):
-                        raise AssertionError("Actual native delivery contains a broken country flag")
-                content = original.evaluate(NATIVE_CONTENT)
-                if displayed.evaluate(NATIVE_CONTENT)!=content:
-                    raise AssertionError("Native delivery changed a row, number, field, flag or ticker link")
-                actual_styles=displayed.evaluate(NATIVE_SNAPSHOT)
-                original_styles=original.evaluate(NATIVE_SNAPSHOT)
-                if actual_styles!=original_styles:
-                    mismatches=[]
-                    for table_id,rows in original_styles.items():
-                        for row_index,row in enumerate(rows):
-                            for cell_index,cell in enumerate(row):
-                                actual=actual_styles[table_id][row_index][cell_index]
-                                if actual!=cell:
-                                    mismatches.append({"table":table_id,"row":row_index,"column":cell_index,
-                                        "expected":cell,"actual":actual})
-                    print("NATIVE_STYLE_MISMATCH:"+json.dumps(mismatches[:3],ensure_ascii=False),flush=True)
-                    raise AssertionError("Native delivery changed a table font, color, padding or alignment")
-                before = Image.open(io.BytesIO(original.screenshot(full_page=True))).convert("RGB")
-                after = Image.open(io.BytesIO(displayed.screenshot(full_page=True))).convert("RGB")
-                if before.size!=after.size or before.tobytes()!=after.tobytes():
-                    raise AssertionError("Native delivery differs from the accepted layout at %dpx (%s)" % (width,host))
-                font_check = displayed.evaluate(NATIVE_FONT_CHECK)
-                if not font_check["all_match"]:
-                    raise AssertionError("Native US and Korean fonts or identical sample glyphs differ")
-                links = displayed.locator("#us tbody tr td:nth-child(3) a")
-                source_urls = original.locator("#us tbody tr td:nth-child(3) a").evaluate_all(
-                    "(links)=>links.map(link=>link.getAttribute('href'))")
-                if links.count()!=len(expected["us"]) or len(source_urls)!=len(expected["us"]):
-                    raise AssertionError("Every native US row must have its own Naver ticker link")
-                if any(not re.fullmatch(r"https://m\.stock\.naver\.com/worldstock/(?:stock|etf)/[A-Za-z0-9._-]+(?:/total)?",url)
-                       for url in source_urls):
-                    raise AssertionError("A US ticker link does not target Naver")
-                displayed.evaluate("""()=>{
-                    window.verifiedClicks=[];
-                    document.addEventListener("click",event=>{
-                        const link=event.target.closest("#us tbody td a");
-                        if(link){event.preventDefault();window.verifiedClicks.push(link.getAttribute("href"));}
-                    },true);
-                }""")
-                for index,url in enumerate(source_urls):
-                    link=links.nth(index)
-                    if link.get_attribute("href")!=url:
-                        raise AssertionError("Native US ticker links changed order")
-                    link.scroll_into_view_if_needed()
-                    bounds=link.bounding_box()
-                    visible=link.evaluate("""element=>{
-                      const link=element.getBoundingClientRect(),cell=element.closest('td').getBoundingClientRect();
-                      const clip=element.closest('.cl')?.getBoundingClientRect()||cell;
-                      return {left:Math.max(link.left,cell.left,clip.left),right:Math.min(link.right,cell.right,clip.right),
-                              top:Math.max(link.top,cell.top,clip.top),bottom:Math.min(link.bottom,cell.bottom,clip.bottom)};
-                    }""")
-                    if visible["right"]<=visible["left"] or visible["bottom"]<=visible["top"]:
-                        raise AssertionError("A native US ticker link has no visible clickable text")
-                    displayed.mouse.click((visible["left"]+visible["right"])/2,
-                                          (visible["top"]+visible["bottom"])/2)
-                if displayed.evaluate("window.verifiedClicks")!=source_urls:
-                    raise AssertionError("A native US ticker does not open its own Naver URL")
-                print("US_LINK_CLICK_QA:"+json.dumps({"host":host,"viewport":width,
-                      "clicked":len(source_urls),"all_match":True,"native":True}),flush=True)
-                print("US_FONT_MATCH_QA:"+json.dumps({"host":host,"viewport":width,
-                      "all_match":True,"native":True,"metrics":font_check}),flush=True)
-                print("DELIVERY_DISPLAY_QA:"+json.dumps({"host":host,"viewport":width,
-                      "us":len(expected["us"]),"native":True,"pixels_identical":True,
-                      "all_rows_fields_links_preserved":True}),flush=True)
-                print("ETF_MARKET_DATE_QA:"+json.dumps({"host":host,"viewport":width,
-                      "native":True,**date_check}),flush=True)
-                print("ETF_PERIOD_RETURN_QA:"+json.dumps({"host":host,"viewport":width,
-                      "native":True,**period_check}),flush=True)
-                print("ETF_MANAGEMENT_STYLE_QA:"+json.dumps({"host":host,"viewport":width,
-                      "native":True,**strategy_check}),flush=True)
-                if host=="gmail" and width==1600:
-                    for table_id,filename,marker in (
-                        ("us","email-actual-native-us.png","PREVIEW_IMAGE_ACTUAL_DELIVERY_US"),
-                        ("kr","email-actual-native-kr.png","PREVIEW_IMAGE_ACTUAL_DELIVERY_KR"),
-                        ("new-kr","email-actual-native-new-kr.png","PREVIEW_IMAGE_ACTUAL_DELIVERY_NEW_KR"),
-                        ("new-us","email-actual-native-new-us.png","PREVIEW_IMAGE_ACTUAL_DELIVERY_NEW_US"),
-                        ("returns","email-actual-native-etf.png","PREVIEW_IMAGE_ACTUAL_DELIVERY_ETF"),
-                    ):
-                        cropped_table_image(displayed,table_id,output/filename,marker)
-                    if displayed.locator("#us tbody tr").count() and displayed.locator("#kr tbody tr").count():
-                        kr_rows=displayed.locator("#kr tbody tr")
-                        first_comparison_row=kr_rows.nth(max(0,kr_rows.count()-3))
-                        first_comparison_row.evaluate("element=>element.scrollIntoView({block:'start'})")
-                        kr=first_comparison_row.bounding_box()
-                        us_rows=displayed.locator("#us tbody tr")
-                        us=us_rows.nth(min(4,us_rows.count()-1)).bounding_box()
-                        section=displayed.locator("#us").bounding_box()
-                        viewport=displayed.viewport_size
-                        clip={"x":max(0,section["x"]),"y":max(0,kr["y"]),
-                              "width":min(section["width"],viewport["width"]-max(0,section["x"])),
-                              "height":min(us["y"]+us["height"],viewport["height"])-max(0,kr["y"])}
-                        if clip["width"]<=0 or clip["height"]<=0:
-                            raise AssertionError("Native font comparison target lies outside the viewport")
-                        png=displayed.screenshot(path=str(output/"email-native-font-comparison.png"),clip=clip)
-                        print("PREVIEW_IMAGE_NATIVE_KR_US_FONTS:"+base64.b64encode(png).decode("ascii"),flush=True)
-                # Model Gmail/browser minimum-font expansion on both native tables.
-                displayed.add_style_tag(content=""".data-table td,.data-table th,
-                    .data-table td a,.data-table td b,.data-table td i{font-size:18px!important}""")
-                expanded = displayed.evaluate(NATIVE_FONT_CHECK)
-                if not expanded["all_match"] or displayed.evaluate(NATIVE_CONTENT)!=content:
-                    raise AssertionError("Native US/Korean font expansion differs or changes report content")
-                if expanded["compared"] and any(
-                    abs(float(pair[country]["style"]["fontSize"].removesuffix("px"))-18)>.001
-                    for pair in expanded["measurements"] for country in ("us","kr")
-                ):
-                    raise AssertionError("Minimum-font simulation did not expand both native tables")
-                print("NATIVE_HIGH_FONT_QA:"+json.dumps({"host":host,"viewport":width,
-                      "font_px":18,"all_match":True,"all_rows_preserved":True}),flush=True)
-            finally:
-                original.close()
-                displayed.close()
-    return True
+for _check_name in ("LAYOUT_CHECK", "DATA_CHECK", "LINK_CHECK"):
+    globals()[_check_name] = (globals()[_check_name].replace("__PROBLEM_LIST__", PROBLEM_LIST)
+                              .replace("__ETF_MINIMUM_YEARS__", str(ETF_MINIMUM_YEARS)))
+
+
+def slim_proof(proof):
+    """The audited fields that the browser recalculates; one JSON string crosses quickly."""
+    keys = ("country", "ticker", "in_ath_report", "in_comparison_universe", "date_status", "price_start_date", "price_end_date",
+            "initial_adjusted_price", "latest_adjusted_price", "price_basis", "lifetime_years", "lifetime_cagr", "cumulative_growth",
+            "return_ytd", "return1y", "return2y", "return3y", "return10y", "period_returns", "price", "ath_price",
+            "management_style", "management_style_source", "management_style_url", "management_style_verified", "management_style_evidence")
+    return json.dumps({**{key: proof[key] for key in ("version", "market_dates", "comparison_universe")},
+                       "etfs": [{key: record.get(key) for key in keys} for record in proof["etfs"]]}, ensure_ascii=False)
+
+
+def require(result, label):
+    if result["problems"]:
+        raise AssertionError(f"{label}: {result['problemCount']} problems: " + "; ".join(result["problems"]))
+    return result
+
+
+def click_us_links(page, expected):
+    """Physically click every US ATH ticker and compare the page that each one opens."""
+    links = page.locator("#us tbody td:nth-child(3) a")
+    urls = links.evaluate_all("links=>links.map(link=>link.getAttribute('href'))")
+    if len(urls) != len(expected["us"]) or any(
+            not re.fullmatch(r"https://m\.stock\.naver\.com/worldstock/(?:stock|etf)/[A-Za-z0-9._-]+(?:/total)?", url) for url in urls):
+        raise AssertionError("Every US row must have its own Naver ticker link")
+    page.evaluate("""()=>{
+        window.verifiedClicks=[];
+        document.addEventListener("click",event=>{
+            const link=event.target.closest("a");
+            if(link){event.preventDefault();window.verifiedClicks.push(link.getAttribute("href"));}
+        },true);
+    }""")
+    for index in range(len(urls)):
+        x, y = page.evaluate("""index=>{
+            const link=document.querySelectorAll("#us tbody td:nth-child(3) a")[index];
+            link.scrollIntoView({block:"center"});
+            const box=link.getBoundingClientRect(),cell=link.closest("td").getBoundingClientRect();
+            return [(box.left+Math.min(box.right,cell.right))/2,(box.top+box.bottom)/2];
+        }""", index)
+        page.mouse.click(x, y)
+    if page.evaluate("window.verifiedClicks") != urls:
+        raise AssertionError("A US ticker does not open its own Naver URL")
+    return len(urls)
+
+
+def save_images(page, output):
+    """Crops for a person to look at: the start of every table and of each ETF group."""
+    names = {"returns": "etf", "new-kr": "new-kr", "new-us": "new-us", "kr": "kr", "us": "us"}
+    targets = [(f"#{table_id}", name) for table_id, name in names.items()]
+    ranked, short = page.evaluate(r"""()=>{
+        const rows=Array.from(document.querySelectorAll("#returns tbody tr"));
+        const find=test=>{const index=rows.findIndex(test);return index<1?null:index-2;};
+        return [find(row=>row.cells[4].textContent==="-"),find(row=>row.cells[16].textContent==="-")];
+    }""")
+    targets += [(f"#returns tbody tr:nth-child({max(1, index + 1)})", name)
+                for index, name in ((ranked, "etf-under-one-year"), (short, "etf-without-price")) if index is not None]
+    for selector, name in targets:
+        if not page.locator(selector).count():
+            continue
+        page.evaluate("selector=>document.querySelector(selector).scrollIntoView({block:'start'})", selector)
+        box, viewport = page.locator(selector).bounding_box(), page.viewport_size
+        top = max(0, box["y"])
+        page.screenshot(path=str(output / f"email-desktop-{name}.png"),
+                        clip={"x": max(0, box["x"]), "y": top, "width": min(box["width"], viewport["width"]),
+                              "height": min(480, viewport["height"] - top, box["height"] if selector.count(" ") == 0 else 480)})
+
+
+def check_display(host, width, document, expected, proof, output):
+    """Check the exact message body in one host and one window width."""
+    from playwright.sync_api import sync_playwright
+    from src.email_flags import flag_images
+    flags = flag_images()
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": width, "height": 1200}, device_scale_factor=1)
+            # Mail clients load each Content-ID picture once, whatever the number of rows.
+            page.route("https://flags.test/*", lambda route: route.fulfill(
+                body=flags["us" if route.request.url.endswith("u.png") else "kr"], content_type="image/png"))
+            page.set_default_timeout(120000)
+            page.set_content(document, wait_until="load")
+            page.evaluate("document.fonts.ready")
+            result = {"host": host, **require(page.evaluate(LAYOUT_CHECK, expected), "Layout")}
+            result["links"] = require(page.evaluate(LINK_CHECK), "Links")["checked"]
+            fonts = page.evaluate(FONT_CHECK)
+            if not fonts["all_match"]:
+                raise AssertionError("US and Korean fonts or identical sample glyphs differ")
+            result["fonts_compared"] = fonts["compared"]
+            # The values do not depend on the window width, so one width per host covers them.
+            if width == 1600:
+                result["data"] = require(page.evaluate(DATA_CHECK, proof), "Data")
+                result["us_link_clicks"] = click_us_links(page, expected)
+                if host == "gmail":
+                    save_images(page, output)
+            # Model a browser minimum-font expansion on every table.
+            page.add_style_tag(content=".data-table td,.data-table th,.data-table td a,.data-table td b,"
+                                       ".data-table td i{font-size:18px!important}")
+            expanded = page.evaluate(FONT_CHECK)
+            if not expanded["all_match"] or any(
+                    abs(float(pair[country]["style"]["fontSize"].removesuffix("px")) - 18) > .001
+                    for pair in expanded["measurements"] for country in ("us", "kr")):
+                raise AssertionError("US/Korean fonts differ when the browser enlarges small text")
+            if page.evaluate("document.documentElement.scrollWidth>window.innerWidth+1.5||"
+                             "Array.from(document.querySelectorAll('.data-table tbody tr')).some(row=>row.getBoundingClientRect().height>60)"):
+                raise AssertionError("Enlarged text no longer stays on one line inside the window")
+            return result
+        except AssertionError as error:
+            raise AssertionError(f"{host} {width}px: {error}") from error
+        finally:
+            browser.close()
+
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--html", type=Path)
     parser.add_argument("--manifest", type=Path)
-    parser.add_argument("--reference", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / "work")
     args = parser.parse_args()
     if args.html and not args.manifest:
         parser.error("--manifest is required with --html to verify every candidate")
     from src.email_flags import inline_flag_sources
     from src.main import compose_email_message, validate_etf_market_dates, bind_market_date_proof
-    from src import report_inline, native_email, email_layout
-    from playwright.sync_api import sync_playwright
+    from src import native_email, email_layout
     args.output.mkdir(parents=True, exist_ok=True)
     proof_path = args.output / "preview-passed.json"
     proof_path.unlink(missing_ok=True)
@@ -1006,11 +689,11 @@ def main():
         market_proof = json.loads(market_proof_bytes.decode("utf-8"))
     else:
         data = preview_data()
+        comparison_etfs = data.pop("comparison_etfs")
         source = email_layout.render_email(**data)
         expected = manifest_for(data)
-        market_proof = bind_market_date_proof(source,expected,
-            validate_etf_market_dates(data["us"],data["kr"],data["info"],
-                                      comparison_etfs=data["etf_info"]["rows"]))
+        market_proof = bind_market_date_proof(source, expected, validate_etf_market_dates(
+            data["us"], data["kr"], data["info"], comparison_etfs=comparison_etfs))
         market_proof_bytes = json.dumps(market_proof,ensure_ascii=False,sort_keys=True).encode("utf-8")
         (args.output / "market-date-proof.json").write_bytes(market_proof_bytes)
     bound_market_proof = bind_market_date_proof(source,expected,market_proof)
@@ -1018,99 +701,37 @@ def main():
            for key in ("body_sha256", "manifest_sha256")):
         raise RuntimeError("ETF market-date proof is not bound to this report body and manifest")
     market_dates = email_layout.validate_etf_date_proof(source,expected,market_proof)
-    size = native_email.validate_source_size(source)
-    print("PREVIEW_HTML_BYTES:%d" % size, flush=True)
-    html_source = inline_flag_sources(source)
-    gmail_source = gmail_host_html(html_source)
-    if args.reference:
-        reference = inline_flag_sources(args.reference.read_text(encoding="utf-8"))
-    elif not args.html:
-        from src.email_layout import render_email
-        reference = inline_flag_sources(render_email(**preview_data(), compact=False))
-    else:
-        parser.error("--reference is required to verify the unchanged layout")
-    reference_gmail = gmail_host_html(reference)
-    (args.output / "email-preview.html").write_text(html_source, encoding="utf-8")
-    (args.output / "email-preview-gmail.html").write_text(gmail_source, encoding="utf-8")
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        try:
-            for host, document in (("standalone", html_source), ("gmail", gmail_source)):
-                for width in (900, 1024, 1280, 1600, 1920):
-                    page = browser.new_page(
-                        viewport={"width": width, "height": 1200}, device_scale_factor=1,
-                    )
-                    try:
-                        page.set_content(document, wait_until="load")
-                        page.evaluate("document.fonts.ready")
-                        result = page.evaluate(LAYOUT_CHECK, expected)
-                        date_check = page.evaluate(MARKET_DATE_CHECK,market_dates)
-                        period_check = page.evaluate(PERIOD_RETURN_CHECK,market_proof)
-                        strategy_check = page.evaluate(MANAGEMENT_STYLE_CHECK,market_proof)
-                        result["market_dates"] = date_check["market_dates"]
-                        result["problems"].extend(date_check["problems"])
-                        result["problems"].extend(period_check["problems"])
-                        result["problems"].extend(strategy_check["problems"])
-                        result["host"] = host
-                        print("LAYOUT_QA:%s" % json.dumps(result, ensure_ascii=False), flush=True)
-                        if result["problems"]:
-                            raise AssertionError("; ".join(result["problems"]))
-                        reference_page = browser.new_page(viewport={"width":width,"height":1200},device_scale_factor=1)
-                        try:
-                            reference_page.set_content(reference_gmail if host=="gmail" else reference,wait_until="load")
-                            reference_page.evaluate("document.fonts.ready")
-                            actual_pixels = Image.open(io.BytesIO(page.screenshot(full_page=True))).convert("RGB")
-                            original_pixels = Image.open(io.BytesIO(reference_page.screenshot(full_page=True))).convert("RGB")
-                            if actual_pixels.size != original_pixels.size or actual_pixels.tobytes() != original_pixels.tobytes():
-                                save_layout_mismatch(page, reference_page, actual_pixels, original_pixels,
-                                                     args.output, width, host)
-                                raise AssertionError("Rendered layout differs from the accepted style at %dpx (%s)" % (width,host))
-                            print("LAYOUT_IDENTICAL:%s:%d" % (host,width),flush=True)
-                        finally:
-                            reference_page.close()
-                        if host == "gmail" and width == 1600:
-                            new_numbering = result["new_country_numbering"]
-                            print("NEW_COUNTRY_NUMBERING:" + json.dumps(new_numbering, ensure_ascii=False), flush=True)
-                            for table_id, filename, marker in (
-                                ("returns", "email-desktop-etf.png", "PREVIEW_IMAGE_DESKTOP_ETF"),
-                                ("new-kr", "email-desktop-new-kr.png", "PREVIEW_IMAGE_DESKTOP_NEW_KR"),
-                                ("new-us", "email-desktop-new-us.png", "PREVIEW_IMAGE_DESKTOP_NEW_US"),
-                                ("us", "email-desktop-stocks.png", "PREVIEW_IMAGE_DESKTOP_STOCKS"),
-                            ):
-                                cropped_table_image(page, table_id, args.output / filename, marker)
-                    finally:
-                        page.close()
-            delivery,package=native_email.prepare(source,expected,args.output)
-            email_layout.validate_etf_date_proof(delivery,expected,market_proof)
-            assets=native_email.verify_package(source,delivery,expected,package,args.output)
-            if assets != {}:
-                raise AssertionError("Native production delivery must not contain report PNGs")
-            wire=compose_email_message(delivery,"ATH 기본표","sender@example.test","reader@example.test",
-                                       {})
-            print("DELIVERY_HTML_BYTES:%d" % len(delivery.encode("utf-8")),flush=True)
-            print("DELIVERY_CANONICAL_BYTES:%d" % native_email.validate_delivery_size(delivery)[1],flush=True)
-            print("DELIVERY_WIRE_BYTES:%d" % len(wire.as_bytes()),flush=True)
-            print("US_NATIVE_COVERAGE:%d" % len(expected["us"]),flush=True)
-            us_font_matches_kr=verify_actual_display(browser,html_source,delivery,expected,args.output,market_dates,market_proof)
-        finally:
-            browser.close()
+    size, canonical = native_email.validate_delivery_size(source)
+    wire = compose_email_message(source, "ATH 기본표", "sender@example.test", "reader@example.test")
+    print(f"EMAIL_BYTES: html {size:,} / canonical {canonical:,} / wire {len(wire.as_bytes()):,}", flush=True)
+    standalone = inline_flag_sources(source)
+    (args.output / "email-preview.html").write_text(standalone, encoding="utf-8")
+    (args.output / "email-preview-gmail.html").write_text(gmail_host_html(standalone), encoding="utf-8")
+    shown = re.sub(r"""\bsrc=(["']?)cid:([uk])\1""", r"src=https://flags.test/\2.png", source)
+    documents = {"standalone": shown, "gmail": gmail_host_html(shown)}
+    slim = slim_proof(market_proof)
+    # Each display gets its own browser process; the longest checks start first.
+    displays = sorted(((host, width) for host in HOSTS for width in VIEWPORTS), key=lambda item: item[1] != 1600)
+    results = []
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as executor:
+        futures = [executor.submit(check_display, host, width, documents[host], expected, slim, args.output)
+                   for host, width in displays]
+        for future in futures:
+            results.append(future.result())
+            print("DISPLAY_QA:" + json.dumps(results[-1], ensure_ascii=False), flush=True)
+    if any(result["new_country_numbering"] != results[0]["new_country_numbering"] for result in results):
+        raise AssertionError("New-security numbering differs between displays")
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
     proof = {
-        "sha256": digest, "body_sha256": digest, "html_bytes": size,
+        "sha256": digest, "html_bytes": size,
         "counts": {key: len(values) for key, values in expected.items()},
-        "viewports": [900, 1024, 1280, 1600, 1920],
-        "hosts": ["standalone", "gmail"], "all_passed": True, "layout_unchanged": True,
-        "delivery_sha256":hashlib.sha256(delivery.encode("utf-8")).hexdigest(),
-        "native_package_sha256":hashlib.sha256((args.output/"native-report.json").read_bytes()).hexdigest(),
-        "delivery_checked":True,"delivery_viewports":[900,1024,1280,1600,1920],
-        "native_checked":True,"us_font_matches_kr":us_font_matches_kr,
-        "high_font_matches_kr":True,
-        "us_link_clicks":len(expected["us"]),"numbering_checked":True,
-        "new_country_numbering":new_numbering,"exact_price_titles_checked":True,
-        "market_dates_checked":True,"market_dates":market_dates,
-        "period_returns_checked":True,
-        "management_styles_checked":True,
-        "market_dates_sha256":hashlib.sha256(market_proof_bytes).hexdigest(),
+        "viewports": list(VIEWPORTS), "hosts": list(HOSTS), "all_passed": True,
+        "numbering_checked": True, "new_country_numbering": results[0]["new_country_numbering"],
+        "us_link_clicks": min(result["us_link_clicks"] for result in results if "us_link_clicks" in result),
+        "us_font_matches_kr": True, "high_font_matches_kr": True, "exact_price_titles_checked": True,
+        "market_dates_checked": True, "market_dates": market_dates,
+        "period_returns_checked": True, "management_styles_checked": True,
+        "market_dates_sha256": hashlib.sha256(market_proof_bytes).hexdigest(),
     }
     proof_path.write_text(json.dumps(proof, ensure_ascii=False, indent=2), encoding="utf-8")
     print("PREVIEW_PASSED:%s" % json.dumps(proof, ensure_ascii=False), flush=True)

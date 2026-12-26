@@ -30,6 +30,7 @@ class TrackerExportIntegrationTests(unittest.TestCase):
                 with ExitStack() as patches:
                     values = {"get_trading_info": data["info"], "get_usd_krw": data["usd_krw"],
                               "get_market_indices": data["indices"], "get_kr_ath": kr,
+                              "get_us_etf_comparison": ([], {"source": "거래소 공식 상장목록", "listed": 2}),
                               "load_snapshots": {"US": {}, "KR": {}}, "compute_new_tickers": []}
                     for name, value in values.items():
                         patches.enter_context(patch("src.main." + name, return_value=value))

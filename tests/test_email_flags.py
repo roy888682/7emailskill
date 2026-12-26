@@ -60,21 +60,25 @@ class FlagTests(unittest.TestCase):
         self.assertIn('alt="성조기"',source)
         self.assertIn('alt="태극기"',source)
 
-    def test_standalone_html_embeds_pngs_and_is_idempotent(self):
-        source=flag_html("US")+flag_html("KR")
-        preview=inline_flag_sources(source)
-        encoded=re.findall(r'src="data:image/png;base64,([^"]+)"',preview)
-        self.assertEqual([base64.b64decode(x) for x in encoded],[self.pngs["us"],self.pngs["kr"]])
-        self.assertNotIn("cid:",preview)
-        self.assertEqual(inline_flag_sources(preview),preview)
-        self.assertIn("data:image/png;base64,",inline_flag_sources("<img src='cid:k'>"))
-
-    def test_unquoted_compact_cids_preserve_exact_pngs(self):
-        source = '<img src=cid:u><img src=cid:k>'
+    def test_standalone_html_embeds_each_png_once_and_is_idempotent(self):
+        rows = "<img src=cid:u alt=성조기><img src=cid:k alt=태극기>" * 500
+        source = "<html><head></head><body>" + flag_html("US") + flag_html("KR") + rows + "</body></html>"
         preview = inline_flag_sources(source)
-        encoded = re.findall(r'src="data:image/png;base64,([^"]+)"',preview)
-        self.assertEqual([base64.b64decode(x) for x in encoded],[self.pngs["us"],self.pngs["kr"]])
+        encoded = re.findall(r"img\[alt=(성조기|태극기)\]\{content:url\(data:image/png;base64,([^)]+)\)\}", preview)
+        self.assertEqual([(label, base64.b64decode(png)) for label, png in encoded],
+                         [("성조기", self.pngs["us"]), ("태극기", self.pngs["kr"])])
+        self.assertLess(preview.index("</style>"), preview.index("</head>"))
+        self.assertEqual((preview.count("alt=성조기>"), preview.count("alt=태극기>")), (500, 500))
         self.assertNotIn("cid:", preview)
+        self.assertEqual(inline_flag_sources(preview), preview)
+        self.assertEqual(inline_flag_sources("<p>국기 없음</p>"), "<p>국기 없음</p>")
+
+    def test_quoted_and_compact_cids_are_all_embedded(self):
+        for source in ("<img src=cid:u alt=성조기>", "<img src='cid:k' alt='태극기'>", '<img src="cid:ath-flag-us" alt="성조기"/>'):
+            preview = inline_flag_sources(source)
+            self.assertIn("data:image/png;base64,", preview)
+            self.assertNotIn("cid:", preview)
+            self.assertNotIn("src", preview)
 
     def test_cached_assets(self):
         self.assertIs(flag_images()["us"],self.pngs["us"])

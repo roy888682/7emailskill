@@ -1,16 +1,23 @@
 """Regressions for the restored 38-security desktop table and direct delivery."""
 import copy
+import hashlib
 import unittest
 from datetime import date, timedelta
 from bs4 import BeautifulSoup
 from src.email_layout import (render_email, etf_section_html, inception_text,
-                              row_size, row_size_html, aum, industry_text, inventory, validate_size,
-                              validate_inventory, MAX_EMAIL_BYTES, CSS, compact_transport_html, security_count,
-                              elapsed_years_text, price_text, initial_price_html, brief_investment_text,
+                              row_size, aum, industry_text, inventory, validate_size,
+                              validate_inventory, MAX_EMAIL_BYTES, CSS, security_count,
+                              elapsed_years_text, price_text, brief_investment_text, audited_cells,
                               validate_etf_date_proof, validate_period_return_evidence,
                               management_style_text, management_style_title, validate_management_style_evidence)
 from tools.preview_email import sample_data, make_stock, manifest_for, set_sample_period_returns
-from src.main import validate_etf_market_dates, build_etf_info, _etf_price_performance, _etf_lifetime_metrics
+from src.main import (validate_etf_market_dates, build_etf_info, _etf_price_performance, _etf_lifetime_metrics,
+                      ETF_CALCULATION_FIELDS, ETF_PERIOD_FIELDS)
+
+
+def cells_of(row):
+    return row.find_all("td", recursive=False)
+
 
 class EmailLayoutTests(unittest.TestCase):
     def setUp(self):
@@ -129,7 +136,7 @@ class EmailLayoutTests(unittest.TestCase):
         data, items = self.minimum_year_data()
         source, manifest = render_email(**data), manifest_for(data)
         proof = validate_etf_market_dates(data["us"], data["kr"], data["info"], comparison_etfs=items)
-        self.assertEqual(manifest["etf"], ["LONG366", "LONGLOW"])
+        self.assertEqual(manifest["etf"], ["LONG366", "LONGLOW", "SHORT365"])
         self.assertIn("SHORT365", manifest["us"])
         self.assertIn("US:SHORT365", manifest["new"])
         record = next(row for row in proof["etfs"] if row["ticker"] == "SHORT365")
@@ -138,18 +145,25 @@ class EmailLayoutTests(unittest.TestCase):
         self.assertLess(record["lifetime_years"], 1)
         self.assertEqual(elapsed_years_text(items[1]["lifetime_years"]), "1.00년")
         self.assertGreater(items[1]["lifetime_years"], 1)
-        self.assertIn("누적연수 1년 이상", BeautifulSoup(source, "html5lib").get_text())
+        doc = BeautifulSoup(source, "html5lib")
+        self.assertIn("No 1~2: 상장 1년 이상, 연환산 높은순 2개 · No 3: 상장 1년 미만, 누적 높은순(연환산은 -) 1개", doc.get_text())
+        young = [cell.get_text() for cell in cells_of(doc.select("#returns tbody tr")[2])]
+        self.assertEqual((young[2], young[4], young[10], young[11]), ("SHORT365", "-", "200.0", "1.00년"))
         self.assertEqual(validate_etf_date_proof(source, manifest, proof), proof["market_dates"])
 
     def test_rank_proof_rejects_rounded_short_age_reintroduction_missing_rows_and_wrong_order(self):
         data, items = self.minimum_year_data()
         proof = validate_etf_market_dates(data["us"], data["kr"], data["info"], comparison_etfs=items)
-        for kind in ("reintroduce_short", "omit_eligible", "wrong_order", "rounded_age"):
+        for kind in ("reintroduce_short", "rank_short_first", "omit_eligible", "omit_short", "wrong_order", "rounded_age"):
             altered = copy.deepcopy(data)
             altered_proof = copy.deepcopy(proof)
             if kind == "reintroduce_short":
                 altered["etf_info"]["rows"].insert(0, items[0])
+            elif kind == "rank_short_first":
+                altered["etf_info"]["rows"].insert(0, altered["etf_info"]["rows"].pop())
             elif kind == "omit_eligible":
+                altered["etf_info"]["rows"].pop(1)
+            elif kind == "omit_short":
                 altered["etf_info"]["rows"].pop()
             elif kind == "wrong_order":
                 altered["etf_info"]["rows"].reverse()
@@ -173,33 +187,34 @@ class EmailLayoutTests(unittest.TestCase):
     def test_market_proof_rejects_changed_columns_prices_dates_and_emphasis(self):
         source = render_email(**self.data)
         manifest, proof = manifest_for(self.data), self.market_proof()
-        for field in ("caption", "date", "price", "return_date", "period_date", "period_heading", "annualized_weight", "obsolete_section"):
+        for field in ("caption", "date", "price", "return_date", "period_date", "period_heading",
+                      "annualized_value", "direction", "listing_date", "obsolete_section"):
             with self.subTest(field=field):
                 doc = BeautifulSoup(source, "html5lib")
+                cells = cells_of(doc.select_one("#returns tbody tr"))
                 if field == "caption":
-                    node = doc.select_one('#etf-market-dates [aria-label="US market date"]')
-                    node["title"] = "2026-10-06"
+                    doc.select_one('#etf-market-dates [aria-label="US market date"]')["title"] = "2026-10-06"
                 elif field == "period_date":
-                    cell = doc.select_one("#returns tbody tr").find_all("td", recursive=False)[7]
-                    cell["title"] = cell["title"] + " changed"
+                    cells[7]["title"] += " changed"
                 elif field == "return_date":
-                    cell = doc.select_one("#returns tbody tr").find_all("td", recursive=False)[14]
-                    cell.select_one(".cl").string = "26-10-06"
+                    cells[14].string = "26-10-06"
                 elif field == "period_heading":
-                    doc.select("#returns thead th")[7].select_one(".cl").string = "5년"
-                elif field == "annualized_weight":
-                    cell = doc.select_one("#returns tbody tr").find_all("td", recursive=False)[4]
-                    cell["class"].remove("cagr")
+                    doc.select("#returns thead th")[7].string = "5년"
+                elif field == "annualized_value":
+                    cells[4].string = "99.9"
+                elif field == "direction":
+                    cells[4]["class"] = "down"
+                elif field == "listing_date":
+                    cells[13].string = "2015-01-01"
                 elif field == "obsolete_section":
                     doc.select_one("#etf").insert_after(doc.new_tag("div", id="etf-low"))
+                elif field == "date":
+                    cells[16]["title"] = cells[16]["title"].replace("2026-10-07", "2026-10-06")
                 else:
-                    cell = doc.select_one("#returns tbody tr").find_all("td", recursive=False)[16]
-                    if field == "date":
-                        cell["title"] = cell["title"].replace("2026-10-07", "2026-10-06")
-                    else:
-                        cell["title"] = cell["title"].replace("정확값 ", "정확값 9", 1)
+                    cells[16]["title"] = "9" + cells[16]["title"]
                 with self.assertRaises(RuntimeError):
                     validate_etf_date_proof(str(doc), manifest, proof)
+
     def test_includes_all_218_us_and_17_kr_rows(self):
         body = render_email(**self.data)
         actual = inventory(body)
@@ -251,7 +266,7 @@ class EmailLayoutTests(unittest.TestCase):
         self.assertNotIn(".tbl", body)
         self.assertIn("text-align:center!important", body)
         doc = BeautifulSoup(body, "html5lib")
-        self.assertNotIn("n",doc.select("#us th")[3].get("class",[]))
+        self.assertTrue(all(cell.get("title", "").startswith(cell.get_text()) for cell in doc.select(".data-table th")))
     def test_etf_is_the_first_data_table_and_new_lists_stay_complete(self):
         body = render_email(**self.data)
         self.assertEqual(inventory(body)["new"],
@@ -265,7 +280,7 @@ class EmailLayoutTests(unittest.TestCase):
         self.assertEqual(doc.select_one("#etf").find_next_sibling()["id"], "new-stocks")
         self.assertEqual([cell.get_text() for cell in doc.select("#returns tbody tr > td:first-child")],
                          [str(rank) for rank in range(1, len(self.data["etf_info"]["rows"]) + 1)])
-        self.assertLess(body.index('id=etf'), body.index('id=new-stocks'))
+        self.assertLess(body.index('id="etf"'), body.index('id="new-stocks"'))
         self.assertIn("ATH 후보 · ETF 연환산 순위", doc.get_text())
         self.assertNotIn("All Time High −10% 이내", doc.get_text())
         self.assertNotIn("현재가",body)
@@ -295,10 +310,12 @@ class EmailLayoutTests(unittest.TestCase):
             self.assertEqual(cells[12].get_text(),row_size(dict(item,asset_type="ETF")))
             self.assertEqual(cells[13].get_text(),inception_text(item))
             self.assertEqual(cells[14].get_text(), item["price_end_date"][2:])
-            self.assertIn(item["price_end_date"], cells[14]["title"])
-            self.assertIn(item["price_end_date"], cells[14].select_one(".cl")["title"])
-            self.assertEqual([cells[i].get("class",[])[-1] for i in range(6,10)],["p1","p2","p3","p10"])
-            self.assertEqual([index for index, cell in enumerate(cells) if "cagr" in cell.get("class", [])], [4])
+            self.assertEqual(cells[14]["title"], item["price_end_date"])
+            # Column styles give the period colors; only a falling or flat direction needs a mark.
+            for index, key in ((4, "lifetime_cagr"), (5, "return_ytd"), (10, "cumulative_return")):
+                shown = float(cells[index].get_text())
+                self.assertEqual(cells[index].get("class", []), [] if shown > 0 else ["down"] if shown < 0 else ["flat"])
+            self.assertTrue(all("class" not in cells[index].attrs for index in range(6, 10)))
     def test_short_headings_ytd_order_and_centered_dates_keep_readable_fonts(self):
         doc = BeautifulSoup(render_email(**self.data), "html5lib")
         table = doc.select_one("#returns")
@@ -308,16 +325,16 @@ class EmailLayoutTests(unittest.TestCase):
         columns = table.select("col")
         for index, width in ((18, "6%"), (5, "4%"), (10, "5.1%"), (4, "4%"), (11, "5.1%"), (13, "7%"), (14, "6.5%"), (15, "5%"), (16, "5%")):
             self.assertEqual(columns[index].get("style"), "width:" + width)
-        for row in table.select("tbody tr"):
-            for index in (13, 14):
-                self.assertIn("d", row.find_all("td", recursive=False)[index].get("class", []))
-        for index in (13, 14):
-            self.assertNotIn("d", table.select("thead th")[index].get("class", []))
         self.assertRegex(CSS, r"\.data-table th\{[^}]*font-size:11.05px;[^}]*text-align:center!important")
-        self.assertIn(".data-table .d{font-size:10.4975px;text-align:center}", CSS)
+        for column, declarations in ((5, "font-weight:bold;background:#fff2cc;color:#c04840"),
+                                     (6, "font-weight:normal;background:transparent"),
+                                     (14, "text-align:center;font-variant-numeric:normal;font-size:10.4975px"),
+                                     (16, "text-align:right;font-variant-numeric:tabular-nums;font-size:11.05px"),
+                                     (19, "text-align:center")):
+            self.assertRegex(CSS, r"\n\.v " + r"\+".join(["td"] * column) + r"\{[^}]*" + declarations.replace("(", r"\("))
+        self.assertEqual([cell.get("class", [None])[0] for cell in table.select("thead th")][4:7], ["g", None, "y"])
+        self.assertIn(".v .g{background:#76551b}", CSS)
         self.assertIn("1·2·3·10년: 각 기간 누적수익률", doc.get_text())
-        self.assertIn(".data-table .cagr{font-weight:bold;background:#fff2cc}", CSS)
-        self.assertIn(".data-table th.cagr{background:#76551b;color:#fff}", CSS)
 
     def test_period_hover_dates_and_exact_prices_are_available_without_rounding(self):
         doc = BeautifulSoup(render_email(**self.data), "html5lib")
@@ -325,17 +342,15 @@ class EmailLayoutTests(unittest.TestCase):
         cells = doc.select_one("#returns tbody tr").find_all("td", recursive=False)
         for column, period in ((5, "ytd"), (6, "1y"), (7, "2y"), (8, "3y"), (9, "10y")):
             detail = item["period_returns"][period]
-            title = cells[column]["title"]
-            if detail is None:
-                self.assertIn("기간 시작 이전 시세 없음", title)
-            else:
-                for key in ("target_date", "start_date", "end_date"):
-                    self.assertIn(detail[key], title)
-                self.assertIn(format(detail["start_price"], ".12g"), title)
-                self.assertIn(format(detail["end_price"], ".12g"), title)
-                self.assertIn(item["price_currency"], title)
-                self.assertIn(item["price_basis"], title)
-            self.assertIn(title, cells[column].select_one(".cl")["title"])
+            self.assertTrue(cells[column]["title"].endswith(
+                f'{detail["start_date"]} · {format(detail["start_price"], ".12g")}'))
+            # The period ends with the row's own return date and exact latest price.
+            self.assertEqual(cells[14]["title"], detail["end_date"])
+            self.assertTrue(cells[16]["title"].startswith(format(detail["end_price"], ".12g") + " "))
+        young = copy.deepcopy(item)
+        young.update(price_start_date="2026-08-03", first_date="2026-08-03")
+        set_sample_period_returns(young)
+        self.assertEqual([audited_cells(young)[column] for column in (5, 6, 9)], [("-", None, "flat"), ("-", None, None), ("-", None, None)])
 
     def test_management_style_beside_investment_area_preserves_source_and_unknown(self):
         styles = ("Active", "Passive", "미확인")
@@ -353,9 +368,11 @@ class EmailLayoutTests(unittest.TestCase):
         for row, displayed, style in zip(rows, doc.select("#returns tbody tr"), styles):
             cell = displayed.find_all("td", recursive=False)[18]
             self.assertEqual(cell.get_text(), style)
-            self.assertEqual(cell["title"], management_style_title(row))
-            self.assertEqual(cell.select_one(".cl")["title"], style + " · " + management_style_title(row))
-            self.assertIn("f", cell.get("class", []))
+            self.assertEqual(cell.get("title"), management_style_title(row))
+        self.assertIsNone(management_style_title(rows[2]))
+        self.assertEqual(management_style_title(rows[0]),
+                         "Issuer strategy statement · Explicit management policy · 공식자료 미확인 · https://example.test/fund/strategy")
+        self.assertIn("근거가 없으면 미확인", doc.select_one("#etf .notes").get_text())
         self.assertEqual(validate_etf_date_proof(source, manifest_for(self.data), self.market_proof()),
                          self.market_proof()["market_dates"])
 
@@ -367,7 +384,7 @@ class EmailLayoutTests(unittest.TestCase):
                 doc, altered = BeautifulSoup(source, "html5lib"), copy.deepcopy(proof)
                 cell = doc.select_one("#returns tbody tr").find_all("td", recursive=False)[18]
                 if change == "display":
-                    cell.select_one(".cl").string = "Active" if cell.get_text() != "Active" else "Passive"
+                    cell.string = "Active" if cell.get_text() != "Active" else "Passive"
                 elif change == "hover":
                     cell["title"] = cell["title"] + " changed"
                 elif change == "unknown_verified":
@@ -392,12 +409,16 @@ class EmailLayoutTests(unittest.TestCase):
     def test_signed_values_and_different_asset_badges_are_preserved(self):
         body = render_email(**self.data)
         doc=BeautifulSoup(body,"html5lib")
-        self.assertTrue(doc.select(".stock-table i, .new-table i"))
-        self.assertTrue(doc.select(".stock-table b, .new-table b"))
+        self.assertTrue(doc.select(".c td i"))
+        self.assertTrue(doc.select(".c td b"))
         for row in doc.select("#us tbody tr, #kr tbody tr, #new-kr tbody tr, #new-us tbody tr"):
-            cells=row.find_all("td",recursive=False)
-            self.assertIn("r",cells[9].get("class",[]))
-            self.assertIn("r",cells[10].get("class",[]))
+            for cell in cells_of(row)[9:11]:
+                self.assertRegex(cell.get_text(), r"^[+-]\d+\.\d%$")
+
+    def test_a_rounded_negative_zero_is_shown_and_colored_as_flat(self):
+        row = dict(self.data["etf_info"]["rows"][0], lifetime_cagr=-.04, return_ytd=-0.0, cumulative_return=.04)
+        cells = audited_cells(row)
+        self.assertEqual([(cells[column][0], cells[column][2]) for column in (4, 5, 10)], [("0.0", "flat")] * 3)
 
     def test_all_ath_and_new_tables_show_recent_and_peak_prices_before_the_gap(self):
         for country, recent, peak in (("us", 1234.56789, 1500.12345),
@@ -422,7 +443,6 @@ class EmailLayoutTests(unittest.TestCase):
             self.assertIn("2026-10-07", cells[7]["title"])
             self.assertIn("2026-09-04", cells[8]["title"])
             self.assertIn("동일 기준 가격 검증", cells[8]["title"])
-            self.assertIn(cells[8]["title"], cells[8].select_one(".cl")["title"])
 
     def test_ath_recent_peak_and_gap_cells_are_bound_to_the_etf_audit(self):
         source = render_email(**self.data)
@@ -433,7 +453,7 @@ class EmailLayoutTests(unittest.TestCase):
                 doc = BeautifulSoup(source, "html5lib")
                 row = next(row for row in doc.select("#us tbody tr")
                            if row.find_all("td", recursive=False)[5].get_text() == "ETF")
-                row.find_all("td", recursive=False)[column].select_one(".cl").string = "1.23"
+                row.find_all("td", recursive=False)[column].string = "1.23"
                 with self.assertRaisesRegex(RuntimeError, "ATH price|ATH gap"):
                     validate_etf_date_proof(str(doc), manifest, proof)
 
@@ -450,30 +470,51 @@ class EmailLayoutTests(unittest.TestCase):
                              [str(number) for number in range(1,count+1)])
             self.assertTrue(all(len(row.find_all("td",recursive=False)) == columns for row in rows))
 
-    def test_optional_etf_details_also_include_sequential_numbers(self):
-        doc = BeautifulSoup(etf_section_html(self.data["etf_info"], include_details=True), "html5lib")
-        table = doc.select_one(".etf-details table")
-        self.assertEqual(table.select_one("thead th").get_text(strip=True), "No.")
-        self.assertEqual([row.find_all("td",recursive=False)[0].get_text(strip=True) for row in table.select("tbody tr")],
-                         [str(number) for number in range(1,21)])
-
-    def test_transport_compaction_preserves_the_exact_table_dom(self):
-        from unittest.mock import patch
-        with patch("src.email_layout.compact_transport_html", side_effect=lambda source: source):
-            expanded = render_email(**self.data)
-        compact = compact_transport_html(expanded)
-        before, after = (BeautifulSoup(source, "html5lib") for source in (expanded, compact))
-        for table_id in ("us","kr","new-kr","new-us","returns"):
-            def cells(document):
-                return [(cell.get_text(),[a.get("href") for a in cell.select("a")],
-                         [img.get("src") for img in cell.select("img")])
-                        for cell in document.find("table",id=table_id).select("th,td")]
-            self.assertEqual(cells(before),cells(after))
-        self.assertLess(len(compact.encode("utf-8")),len(expanded.encode("utf-8")))
-        self.assertEqual(inventory(compact),inventory(expanded))
-
     def test_layout_styles_are_identical_to_the_accepted_version(self):
-        self.assertEqual(CSS, BASELINE_CSS)
+        # Change this only together with a passing tools/preview_email.py browser check.
+        self.assertEqual(hashlib.sha256(CSS.encode("utf-8")).hexdigest(), ACCEPTED_CSS_SHA256)
+
+    def test_every_etf_is_listed_even_without_a_ranking_or_price(self):
+        rows = self.data["etf_info"]["rows"]
+        bond = set_sample_period_returns(dict(rows[0], ticker="BONDY", name="Short Treasury ETF", bond_etf=True,
+                                              area_text="채권·국채", comparison_only=True, price_start_date="2026-08-03",
+                                              first_date="2026-08-03", inception="2026-08-03"))
+        unpriced = dict(rows[0], ticker="NOPRICE", comparison_only=True, date_status="unavailable",
+                        **{key: None for key in ETF_CALCULATION_FIELDS},
+                        period_returns={key: None for key in ETF_PERIOD_FIELDS})
+        comparison = rows + [unpriced, bond]
+        self.data["etf_info"] = dict(build_etf_info(self.data["us"], self.data["kr"], comparison),
+                                     us_listing={"source": "거래소 공식 상장목록", "listed": 12})
+        source, manifest = render_email(**self.data), manifest_for(self.data)
+        self.assertEqual(manifest["etf"], [row["ticker"] for row in rows] + ["BONDY", "NOPRICE"])
+        doc = BeautifulSoup(source, "html5lib")
+        text = doc.select_one("#etf").get_text()
+        self.assertIn("한국·미국 상장 ETF 전체 22개 · 한국 10개 / 미국 12개 · 채권 ETF 1개 포함", text)
+        self.assertIn("No 1~20: 상장 1년 이상, 연환산 높은순 20개 · No 21: 상장 1년 미만, 누적 높은순(연환산은 -) 1개 · "
+                      "No 22: 시세 미확보 1개", text)
+        self.assertNotIn("전체 목록을 받지 못해", text)
+        young, missing = (cells_of(row) for row in doc.select("#returns tbody tr")[-2:])
+        self.assertEqual([young[index].get_text() for index in (0, 2, 4, 17)], ["21", "BONDY", "-", "채권·국채"])
+        self.assertEqual([cell.get_text() for cell in missing[4:12]] + [missing[index].get_text() for index in (14, 15, 16)],
+                         ["-"] * 8 + ["미확인", "-", "-"])
+        proof = validate_etf_market_dates(self.data["us"], self.data["kr"], self.data["info"], comparison)
+        self.assertEqual(validate_etf_date_proof(source, manifest, proof), proof["market_dates"])
+        for column in (10, 16):
+            altered = BeautifulSoup(source, "html5lib")
+            cells_of(altered.select("#returns tbody tr")[-1])[column].string = "1"
+            with self.subTest(claimed=column), self.assertRaisesRegex(RuntimeError, "audited evidence"):
+                validate_etf_date_proof(str(altered), manifest, proof)
+
+    def test_a_missing_us_listing_is_stated_in_the_mail(self):
+        self.data["etf_info"]["us_listing"] = {"source": None, "listed": None}
+        self.assertIn("오늘은 미국 전체 목록을 받지 못해 주요 미국 ETF만 표시합니다", etf_section_html(self.data["etf_info"]))
+
+    def test_smtp_line_limit_is_enforced_without_dropping_a_security(self):
+        source = render_email(**self.data)
+        self.assertLessEqual(max(len(line.encode("utf-8")) for line in source.splitlines()), 700)
+        self.data["us"][0]["name"] = "가" * 400
+        with self.assertRaisesRegex(RuntimeError, "SMTP line limit"):
+            render_email(**self.data)
 
     def test_missing_data_and_empty_report(self):
         self.assertEqual(inception_text({"first_date":"2016-01-02"}),"2016-01-02")
@@ -496,33 +537,23 @@ class EmailLayoutTests(unittest.TestCase):
                                 (.55309,"5,530억원"),(.0003,"3억원")):
             with self.subTest(value=value):
                 self.assertEqual(aum(value),expected)
-                html=row_size_html({"asset_type":"주식","mcap":value})
-                self.assertEqual("color:#c23932" in html,value<1)
         for invalid in (None,0,-1,float("nan"),float("inf")):
             with self.subTest(invalid=invalid):
                 self.assertEqual(aum(invalid),"-")
                 self.assertEqual(row_size({"asset_type":"ETF","aum":invalid,"mcap":.55309}),"5,530억원")
 
-    def test_small_aum_is_red_in_every_security_section_and_native_delivery(self):
-        from src import native_email
-        import tempfile
-        self.data["us"][0]["mcap"] = .55309
-        self.data["kr"][0]["mcap"] = .55309
-        self.data["etf_info"]["rows"][0]["aum"] = .55309
-        body=render_email(**self.data)
-        # Use a small complete inventory to keep this threshold regression bounded.
-        data=dict(self.data,us=self.data["us"][:1],kr=self.data["kr"][:1],
-                  new_us=self.data["us"][:1],new_kr=self.data["kr"][:1],
-                  etf_info={"rows":self.data["etf_info"]["rows"][:1]})
-        source=render_email(**data)
-        with tempfile.TemporaryDirectory() as directory:
-            delivery,_=native_email.prepare(source,inventory(source),directory)
-        for html in (body,delivery):
-            doc=BeautifulSoup(html,"html5lib")
-            for table_id,column in (("us",6),("kr",6),("new-kr",6),("new-us",6),("returns",12)):
-                cell=doc.select_one("#"+table_id+" tbody tr").find_all("td",recursive=False)[column]
-                self.assertEqual(cell.get_text(),"5,530억원")
-                self.assertEqual(cell.find("span",style=True)["style"],"color:#c23932")
+    def test_only_a_small_aum_is_red_in_every_security_section(self):
+        self.data["new_us"], self.data["new_kr"] = self.data["us"][:2], self.data["kr"][:2]
+        for number, size, text in ((0, .55309, "5,530억원"), (1, 1.0, "1조원")):
+            for row in (self.data["us"][number], self.data["kr"][number]):
+                row["mcap"] = size
+            self.data["etf_info"]["rows"][number]["aum"] = size
+        doc = BeautifulSoup(render_email(**self.data), "html5lib")
+        for table_id, column in (("us", 6), ("kr", 6), ("new-kr", 6), ("new-us", 6), ("returns", 12)):
+            small, normal = (cells_of(row)[column] for row in doc.select("#" + table_id + " tbody tr")[:2])
+            self.assertEqual((small.get_text(), small.get("class")), ("5,530억원", ["r"]))
+            self.assertEqual((normal.get_text(), normal.get("class")), ("1조원", None))
+        self.assertIn(".data-table .r{color:#c23932}", CSS)
     def test_stricter_delivery_size_guard(self):
         self.assertLessEqual(MAX_EMAIL_BYTES,85000)
         with self.assertRaises(RuntimeError):
@@ -544,9 +575,8 @@ class EmailLayoutTests(unittest.TestCase):
         for table_id in ("us", "kr", "new-kr", "new-us", "returns"):
             for row in doc.select("#" + table_id + " tbody tr"):
                 cell = row.find_all("td", recursive=False)[3]
-                self.assertNotIn("w", cell.get("class", []))
-                self.assertEqual(cell.select_one(".nm").get_text(), name)
-        self.assertIn("overflow:hidden;text-overflow:ellipsis;white-space:nowrap", CSS)
+                self.assertEqual((cell.get_text(), cell["title"]), (name, name))
+        self.assertIn("white-space:nowrap;overflow:hidden;text-overflow:ellipsis", CSS)
 
     def test_elapsed_years_show_the_used_fraction_and_missing_values(self):
         self.assertEqual(elapsed_years_text(10.398), "10.40년")
@@ -559,12 +589,12 @@ class EmailLayoutTests(unittest.TestCase):
         doc = BeautifulSoup(body, "html5lib")
         for table_id in ("us", "kr", "new-kr", "new-us"):
             table = doc.select_one("#" + table_id)
-            self.assertIn("iw", table.select("thead th")[4].get("class", []))
-            for row in table.select("tbody tr"):
+            self.assertEqual(table.select("col")[4].get("style"), "width:126px")
+            for row, item in zip(table.select("tbody tr"), self.data[table_id[-2:]] if "new" not in table_id else
+                                 self.data["new_" + table_id[-2:]]):
                 cell = row.find_all("td", recursive=False)[4]
-                self.assertIn("iw", cell.get("class", []))
-                self.assertEqual(cell.select_one(".iwc").get_text(), cell.get_text())
-        self.assertIn(".data-table .iw{width:126px;max-width:126px}", CSS)
+                self.assertEqual(cell.get_text(), brief_investment_text(item))
+                self.assertIn(cell.get_text(), cell["title"])
 
     def test_full_ranking_keeps_rows_beyond_three_hundred_and_all_nineteen_columns(self):
         base = self.data["etf_info"]["rows"][0]
@@ -578,50 +608,16 @@ class EmailLayoutTests(unittest.TestCase):
         self.assertTrue(all(len(row.find_all("td", recursive=False)) == 19 for row in rendered))
         self.assertEqual(rendered[-1].find_all("td", recursive=False)[0].get_text(), "325")
         self.assertEqual(inventory(str(doc))["etf"], [row["ticker"] for row in rows])
-        self.assertIn("내림차순 · 전체 325개", doc.get_text())
+        self.assertIn("상장 ETF 전체 325개", doc.get_text())
 
-    def test_all_columns_retain_full_values_in_one_line_clipping_containers(self):
+    def test_column_widths_and_separators_are_fixed(self):
         doc = BeautifulSoup(render_email(**self.data), "html5lib")
-        for cell in doc.select(".data-table td, .data-table th"):
-            clip = cell.select_one(".cl,.nm")
-            self.assertIsNotNone(clip)
-            self.assertEqual(clip.get_text(), cell.get_text())
-            self.assertIn(cell.get_text(), clip.get("title", ""))
+        for table_id, column, width in (("us",6,"84px"),("kr",6,"84px"),
+                                         ("new-kr",6,"84px"),("new-us",6,"84px"),("returns",12,"96px"),
+                                         ("new-kr",3,"19%"),("new-us",3,"19%"),("returns",0,"3.3%")):
+            self.assertEqual(doc.select_one("#" + table_id).select("col")[column].get("style"), "width:" + width)
         self.assertIn("border-right:1px solid #000", CSS)
         self.assertIn("table-layout:fixed", CSS)
-
-    def test_column_widths_survive_repeated_html_transport_compaction(self):
-        source = render_email(**self.data)
-        doc = BeautifulSoup(source, "html5lib")
-        for table_id, column, width in (("us",6,"84px"),("kr",6,"84px"),
-                                         ("new-kr",6,"84px"),("new-us",6,"84px"),("returns",12,"96px")):
-            self.assertEqual(doc.select_one("#" + table_id).select("col")[column].get("style"), "width:" + width)
-        for table_id in ("new-kr", "new-us"):
-            self.assertEqual(doc.select_one("#" + table_id).select("col")[3].get("style"), "width:19%")
-        expected = [node.get("style") for node in doc.select("col")]
-        self.assertTrue(expected)
-        self.assertTrue(all(not value.endswith("/") for value in expected if value))
-        for _ in range(3):
-            source = compact_transport_html(source)
-            self.assertEqual([node.get("style") for node in BeautifulSoup(source, "html5lib").select("col")], expected)
-
-    def test_long_ticker_ellipsis_retains_the_bold_cell_after_transport_compaction(self):
-        seen = set()
-        for item in self.data["us"] + self.data["kr"] + self.data["etf_info"]["rows"]:
-            if id(item) not in seen:
-                item["ticker"] = "LONGTICKER_" + item["ticker"]
-                seen.add(id(item))
-        source = render_email(**self.data, compact=False)
-        for _ in range(3):
-            source = compact_transport_html(source)
-            doc = BeautifulSoup(source, "html5lib")
-            self.assertIn(".data-table .t{font-weight:bold}", source)
-            for table_id in ("returns", "new-kr", "new-us", "kr", "us"):
-                for row in doc.select("#" + table_id + " tbody tr"):
-                    cell = row.find_all("td", recursive=False)[2]
-                    self.assertIn("t", cell.get("class", []))
-                    self.assertIn("LONGTICKER_", cell.select_one("a").get_text())
-                    self.assertEqual(cell.select_one(".cl").get_text(), cell.get_text())
 
     def test_price_columns_show_subunit_initial_prices_and_preserve_exact_verification_values(self):
         item = self.data["etf_info"]["rows"][0]
@@ -635,10 +631,7 @@ class EmailLayoutTests(unittest.TestCase):
         cells = doc.select_one("#returns tbody tr").find_all("td", recursive=False)
         for index,key,date_value in ((15,"initial_adjusted_price","2016-05-19"),(16,"latest_adjusted_price","2026-10-07")):
             self.assertEqual(cells[index].get_text(), "0.00" if index == 15 else "123,456")
-            expected_detail = (f'정확값 {format(item[key], ".12g")} · {date_value} · '
-                               'Yahoo 제공 수정주가(auto_adjust) · USD')
-            self.assertEqual(cells[index]["title"], expected_detail)
-            self.assertIn(expected_detail, cells[index].select_one(".cl")["title"])
+            self.assertEqual(cells[index]["title"], f'{format(item[key], ".12g")} USD · {date_value} · Yahoo 수정주가')
         for value, expected in ((1234.999, "1,234"), (1.999, "1"), (.999, "0")):
             self.assertEqual(price_text(value), expected)
         for value, expected in ((1234.999, "1,234"), (1, "1"), (.999, "1.00"),
@@ -654,19 +647,13 @@ class EmailLayoutTests(unittest.TestCase):
                  (.9999999999996, "1.00", True), (1.0, "1", False),
                  (1.999, "1", False), (None, "-", False), (0, "-", False),
                  (float("nan"), "-", False), (True, "-", False))
+        row = self.data["etf_info"]["rows"][0]
         for value, text, red in cases:
             with self.subTest(value=value):
-                doc = BeautifulSoup(initial_price_html(value), "html5lib")
-                self.assertEqual(doc.get_text(), text)
-                self.assertEqual(len(doc.select(".initial-price-small")), int(red))
-        self.assertIn(".initial-price-small{color:#c23932}", CSS)
-        row = self.data["etf_info"]["rows"][0]
-        row.update(initial_adjusted_price=.999, latest_adjusted_price=.5)
-        doc = BeautifulSoup(render_email(**self.data), "html5lib")
-        cells = doc.select_one("#returns tbody tr").find_all("td", recursive=False)
-        self.assertEqual(cells[15].select_one(".initial-price-small").get_text(), "1.00")
-        self.assertIsNone(cells[16].select_one(".initial-price-small"))
-        self.assertEqual(cells[16].get_text(), "0")
+                cells = audited_cells(dict(row, initial_adjusted_price=value, latest_adjusted_price=.5))
+                self.assertEqual((cells[15][0], cells[15][2]), (text, "r" if red else None))
+                # A latest price below one keeps its normal color.
+                self.assertEqual((cells[16][0], cells[16][2]), ("0", None))
 
     def test_exact_price_audit_rejects_missing_or_misplaced_subunit_red_markers(self):
         source = render_email(**self.data)
@@ -676,17 +663,12 @@ class EmailLayoutTests(unittest.TestCase):
             with self.subTest(change=change):
                 doc = BeautifulSoup(source, "html5lib")
                 if change == "remove_initial_marker":
-                    marker = doc.select_one("#returns .initial-price-small")
-                    self.assertIsNotNone(marker)
-                    marker.unwrap()
+                    marked = [cells_of(row)[15] for row in doc.select("#returns tbody tr") if cells_of(row)[15].get("class") == ["r"]]
+                    self.assertEqual([cell.get_text() for cell in marked], ["0.12"])
+                    del marked[0]["class"]
                 else:
-                    cell = doc.select_one("#returns tbody tr").find_all("td", recursive=False)[16]
-                    marker = doc.new_tag("span", attrs={"class": "initial-price-small"})
-                    clip = cell.select_one(".cl")
-                    for child in list(clip.contents):
-                        marker.append(child.extract())
-                    clip.append(marker)
-                with self.assertRaisesRegex(RuntimeError, "sub-unit initial price emphasis"):
+                    cells_of(doc.select_one("#returns tbody tr"))[16]["class"] = "r"
+                with self.assertRaisesRegex(RuntimeError, "최초가|최근가"):
                     validate_etf_date_proof(str(doc), manifest, proof)
 
     def test_brief_etf_investment_labels_remain_in_the_final_columns(self):
@@ -697,6 +679,10 @@ class EmailLayoutTests(unittest.TestCase):
         self.assertEqual(brief_investment_text({"asset_type":"ETF","ticker":"QQQ"}), "나스닥100")
         self.assertEqual(brief_investment_text({"asset_type":"ETF","ticker":"TQQQ"}), "나스닥100·일일3배")
         self.assertEqual(brief_investment_text({"asset_type":"ETF","name":"Goldman Sachs ActiveBeta US Large Cap Equity ETF","investment_area":"미국대형주"}), "미국대형주")
+        # A fixed label and the exposure win over words that only occur in the fund's index or name.
+        self.assertEqual(brief_investment_text({"asset_type":"ETF","name":"KODEX 미국S&P500채권혼합","area_text":"채권혼합"}), "채권혼합")
+        self.assertEqual(brief_investment_text({"asset_type":"ETF","name":"KODEX 반도체레버리지","market":"KOSPI","exposure":"레버리지"}), "한국반도체·레버리지")
+        self.assertEqual(brief_investment_text({"asset_type":"ETF","name":"Bull 2X","investment_area":"레버리지","exposure":"레버리지"}), "레버리지")
 
 class PeriodReturnEvidenceTests(unittest.TestCase):
     def record(self):
@@ -759,7 +745,7 @@ class PeriodReturnEvidenceTests(unittest.TestCase):
             validate_period_return_evidence(record)
 
 
-BASELINE_CSS = "\nbody{margin:0;background:#f2f5f8;color:#17263d;font-family:Arial,'Malgun Gothic','Apple SD Gothic Neo',sans-serif;font-size:13.26px;line-height:1.4}\ntable{border-collapse:collapse}a{color:#1260ad;text-decoration:none}\n.shell{max-width:1360px;margin:0 auto;padding:12px;color:#17263d;background:#f2f5f8;font-family:Arial,'Malgun Gothic','Apple SD Gothic Neo',sans-serif;font-size:13.26px;line-height:1.4}.layout{width:100%;table-layout:fixed}\n.hero{background:#11243c;color:#fff;border-radius:9px;padding:12px 16px}.hero .eyebrow{display:none}\n.hero h1{font-size:20.995px;line-height:1.2;margin:0 0 5px}.date{font-size:12.155px;color:#c5d5e4}\n.hero .foot{font-size:11.05px;color:#9eb5cc;border-top:1px solid #30465f;padding-top:6px;margin-top:7px}\n.summary{margin-top:8px;background:#fff;border:1px solid #dfe7ef;border-radius:8px;padding:8px 10px}\n.summary td{width:50%;padding:0 3px;vertical-align:top}.count{font-size:18.785px;font-weight:bold}\n.market{font-weight:bold;font-size:12.155px;margin-bottom:2px}.muted{font-size:11.05px;color:#667a90}\n.section{margin-top:14px}.section h2{margin:0;font-size:17.68px;line-height:1.25}\n.intro,.etf-caption{font-size:11.05px;color:#64778b;margin:4px 0 7px}\n.data-table{width:100%;table-layout:fixed;background:#fff;border:1px solid #dce5ee;font-size:10.4975px;line-height:1.25}\n.data-table th,.data-table td{white-space:nowrap;overflow:hidden;padding:3px 1px;text-align:left;vertical-align:middle;border-right:1px solid #000}\n.data-table th:last-child,.data-table td:last-child{border-right:0}\n.data-table th{background:#163b68;color:#fff;font-weight:bold;font-size:11.05px;white-space:nowrap;text-align:center!important}\n.data-table .cl,.data-table .nm,.data-table .iwc{display:block;width:100%;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.data-table .iw{width:126px;max-width:126px}\n.data-table .nm{text-align:left}\n.stock-table th{background:#ee990b;color:#fff}\n.asset{display:inline-block;border-radius:3px;padding:1px 3px;font-size:9.945px;font-weight:bold}.s{background:#dff3ee;color:#087569}.e{background:#eee5fa;color:#753caf}\n.data-table td{border-bottom:1px solid #e7edf3}.data-table tbody tr:nth-child(even){background:#f6f8fb}\n.data-table .n{text-align:right;font-variant-numeric:tabular-nums}\n.data-table .f{text-align:center;padding-left:1px;padding-right:1px}.f img{width:20px;height:auto;vertical-align:middle}\n.data-table .t{font-weight:bold}.data-table .y{background:#eaf1fb}\n.data-table th.y{background:#2b4665;color:#fff}.data-table .d{font-size:10.4975px;text-align:center}\n.etf-comparison .data-table{font-size:11.05px}.metric-label{display:none}.m{display:block;font-size:11.05px;font-weight:inherit;line-height:1.25}\n.data-table .cagr{font-weight:bold;background:#fff2cc}\n.data-table th.cagr{background:#76551b;color:#fff}\n.etf-details{margin-top:12px}.etf-details h3{font-size:14.365px;margin:0 0 6px}\n.up{color:#c04840}.down{color:#2862a6}.flat{color:#52677d}\n.initial-price-small{color:#c23932}\n.new-section{border-top:3px solid #ee990b;padding-top:8px}.new-table th{background:#ee990b}.r{color:#c23932}.data-table .p1{color:#c23932}.data-table .p2{color:#245ba6}.data-table .p3{color:#087d67}.data-table .p10{color:#7944b0}.data-table .z{background:#f6f8fb}\n.new{background:#e6f3ed;color:#237353;border-radius:3px;padding:0 3px;margin-left:3px;font-size:8.84px;font-weight:bold}\n.notice{background:#fff4dc;color:#796438;border-radius:6px;padding:8px 10px;font-size:11.05px;margin:8px 0}\n.report-note{padding:8px 10px;background:#e8f0f8;border-radius:6px;color:#405d7a;font-size:11.05px}\n.notes{font-size:9.945px;line-height:1.5;color:#75869a;margin:8px 0}.footer{text-align:center;color:#8a9aab;font-size:9.945px;padding:16px 0 8px}\n"
+ACCEPTED_CSS_SHA256 = "805c6a80dbdbdabf485458531b8a167ec8982e41ac5119ab078d55af07f51b1a"
 
 if __name__=="__main__":
     unittest.main()

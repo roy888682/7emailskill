@@ -15,7 +15,7 @@ concurrency:
 jobs:
   send-ath-email:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 120  # 한국·미국 ETF 전체 수집과 7천여 행의 화면 검증 시간을 포함한 상한
 
     steps:
       - name: ⬇️ 코드 체크아웃
@@ -83,7 +83,7 @@ jobs:
         run: python src/main.py --prepare-only
 
       - name: 🖥️ 한미 HTML 글자·양식·전체 종목·확대 글꼴 검증
-        run: python tools/preview_email.py --html work/email-body.html --manifest work/report-manifest.json --reference work/email-reference.html
+        run: python tools/preview_email.py --html work/email-body.html --manifest work/report-manifest.json
 
       - name: 📧 검증된 전체 본문 발송
         env:
