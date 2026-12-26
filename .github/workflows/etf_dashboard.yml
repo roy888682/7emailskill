@@ -29,7 +29,7 @@ jobs:
   update:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 120 # Collecting every US and Korean ETF, when no report did it today, takes far longer than an import.
     permissions:
       contents: write
       actions: read
@@ -61,17 +61,24 @@ jobs:
         run: |
           python src/main.py --prepare-only
           python tools/sync_etf_history.py --snapshot work/etf-tracker-snapshot.json
-      - name: Save observations and chart data permanently in Git
+      - name: Refresh a small part of the US ETF classifications
+        continue-on-error: true # Names and categories may be a few days old; observations must not wait for them.
+        timeout-minutes: 10
+        run: |
+          pip install -r requirements.txt
+          python tools/update_us_etf_metadata.py --limit 300 --budget 120
+      - name: Save observations permanently in Git
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add data/etf-history dashboard/data
+          git add data/etf-history
+          if [ -f data/us-etf-metadata.json ]; then git add data/us-etf-metadata.json; fi
           if ! git diff --cached --quiet; then
             git commit -m 'data: save daily ETF CAGR observations'
-            git pull --rebase origin main
+            git pull --rebase --autostash origin main
             git push origin HEAD:main
           fi
-      - name: Upload dashboard
+      - name: Upload dashboard with the chart data generated above
         uses: actions/upload-pages-artifact@v3
         with:
           path: dashboard
